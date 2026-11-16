@@ -40,10 +40,14 @@ export function mediaAt(
     const end = Date.parse(segment.wallEnd);
     if (instant >= start && instant <= end)
       return {
-        at: Math.min(
-          segment.mediaEnd,
-          segment.mediaStart + (instant - start) / 1000,
-        ),
+        // The stopwatch and the decoded audio rarely agree to the second, so
+        // go by how far through the stretch the instant is, not by seconds.
+        at:
+          end > start
+            ? segment.mediaStart +
+              ((instant - start) / (end - start)) *
+                (segment.mediaEnd - segment.mediaStart)
+            : segment.mediaStart,
         reason: "",
       };
     // Taken while capture was paused: nothing was recorded at that instant,
@@ -61,10 +65,15 @@ export function wallAt(
   media: number,
 ): number | null {
   for (const segment of segments)
-    if (media >= segment.mediaStart && media <= segment.mediaEnd)
-      return (
-        Date.parse(segment.wallStart) + (media - segment.mediaStart) * 1000
-      );
+    if (media >= segment.mediaStart && media <= segment.mediaEnd) {
+      const start = Date.parse(segment.wallStart);
+      const length = segment.mediaEnd - segment.mediaStart;
+      return length > 0
+        ? start +
+            ((media - segment.mediaStart) / length) *
+              (Date.parse(segment.wallEnd) - start)
+        : start;
+    }
   return null;
 }
 

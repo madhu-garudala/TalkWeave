@@ -314,6 +314,36 @@ test("closing or reloading the page mid-recording loses nothing", async ({
   );
 });
 
+test("a second tab on the same notebook leaves a recording in progress alone", async ({
+  page,
+  context,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Start listening" }).click();
+  await expect(recButton(page)).toBeVisible();
+  await expect
+    .poll(() => clockSeconds(page), { timeout: 15_000 })
+    .toBeGreaterThanOrEqual(3);
+  // The same notebook, opened again while the first tab is still recording.
+  const second = await context.newPage();
+  await second.goto(page.url());
+  await expect(second.getByText(/open in another tab/)).toBeVisible({
+    timeout: 15_000,
+  });
+  await second.waitForTimeout(2000);
+  // The second tab did not save the half-made recording as its own.
+  expect((await load(page)).audio).toBeFalsy();
+  await expect
+    .poll(() => clockSeconds(page), { timeout: 15_000 })
+    .toBeGreaterThanOrEqual(7);
+  await page.getByRole("button", { name: "Finish" }).click();
+  await expect(recorded(page)).toBeVisible({ timeout: 30_000 });
+  const s = await load(page);
+  expect(s.audio!.parts).toHaveLength(1);
+  expect(s.audio!.duration).toBeGreaterThan(6);
+  await second.close();
+});
+
 test("a recording made elsewhere can be brought in and lined up with photos", async ({
   page,
 }) => {

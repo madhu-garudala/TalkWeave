@@ -100,25 +100,33 @@ export function pickCaptions(
       : [];
   const spoken =
     typeof info.language === "string" ? info.language.toLowerCase() : "";
-  const base = spoken.split("-")[0];
   const manual = keys(info.subtitles);
   const auto = keys(info.automatic_captions);
   const find = (all: string[], want: string) =>
     all.find((k) => k.toLowerCase() === want) ||
     all.find((k) => k.toLowerCase().split("-")[0] === want.split("-")[0]);
+  // Automatic lists carry a translation into every language; only the track
+  // marked as the original is the talk as spoken.
+  const originals = auto.filter((k) => k.toLowerCase().endsWith("-orig"));
+  // When the site does not say what is spoken, one marked original settles
+  // it. Otherwise it is unknown, and a guess would import a translation.
+  const known =
+    spoken ||
+    (originals.length === 1
+      ? originals[0].toLowerCase().replace(/-orig$/, "")
+      : "");
   if (manual.length) {
-    const lang = spoken
-      ? find(manual, spoken)
+    const lang = known
+      ? find(manual, known)
       : manual.length === 1
         ? manual[0]
-        : find(manual, "en");
+        : undefined;
     if (lang) return { kind: "manual", lang };
   }
-  // Automatic lists carry a translation into every language; only the
-  // original track is the talk as spoken.
+  if (!known) return null;
   const original =
-    auto.find((k) => k.toLowerCase() === `${base || "en"}-orig`) ||
-    (spoken ? find(auto, spoken) : auto.find((k) => k.toLowerCase() === "en"));
+    originals.find((k) => k.toLowerCase() === `${known.split("-")[0]}-orig`) ||
+    (spoken ? find(auto, spoken) : undefined);
   return original ? { kind: "auto", lang: original } : null;
 }
 

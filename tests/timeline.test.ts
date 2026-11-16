@@ -196,3 +196,41 @@ test("clock labels", () => {
   assert.equal(clock(3725), "1:02:05");
   assert.equal(clock(0), "0:00");
 });
+
+test("after drift correction a photo lands by how far through the stretch it was taken", () => {
+  const start = Date.parse("2026-11-10T19:00:00Z");
+  const iso = (seconds: number) =>
+    new Date(start + seconds * 1000).toISOString();
+  // Two hours on the browser's clock decoded to thirty seconds less.
+  const one = fitIntervals(
+    [{ wallStart: iso(0), wallEnd: iso(7200), mediaStart: 0, mediaEnd: 7200 }],
+    iso(0),
+    7170,
+  );
+  assert.equal(one.exact, true);
+  assert.equal(mediaAt(one.segments, start + 3600_000).at, 3585);
+  assert.equal(wallAt(one.segments, 3585), start + 3600_000);
+  assert.equal(mediaAt(one.segments, start + 7200_000).at, 7170);
+  // With a pause: each stretch is scaled on its own, and the pause stays a gap.
+  const two = fitIntervals(
+    [
+      { wallStart: iso(0), wallEnd: iso(1000), mediaStart: 0, mediaEnd: 1000 },
+      {
+        wallStart: iso(1600),
+        wallEnd: iso(2600),
+        mediaStart: 1000,
+        mediaEnd: 2000,
+      },
+    ],
+    iso(0),
+    1995,
+  );
+  assert.equal(two.exact, true);
+  const inSecond = mediaAt(two.segments, start + 2100_000).at!;
+  assert.ok(Math.abs(inSecond - 1496.25) < 1e-6);
+  assert.ok(Math.abs(wallAt(two.segments, inSecond)! - (start + 2100_000)) < 1);
+  assert.deepEqual(mediaAt(two.segments, start + 1300_000), {
+    at: 997.5,
+    reason: "gap",
+  });
+});

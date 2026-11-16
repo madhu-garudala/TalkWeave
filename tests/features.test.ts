@@ -126,6 +126,14 @@ test("captions are taken in the talk's own language, written ones first, never a
   assert.equal(pickCaptions({}), null);
   // Unknown language and only translations on offer: transcribe instead.
   assert.equal(pickCaptions({ automatic_captions: { fr: [], ja: [] } }), null);
+  // Unknown language, but one track is marked as the original: that is the talk, not English.
+  assert.deepEqual(
+    pickCaptions({ automatic_captions: { "ja-orig": [], ja: [], en: [] } }),
+    { kind: "auto", lang: "ja-orig" },
+  );
+  // Unknown language and nothing marks the original: do not guess English.
+  assert.equal(pickCaptions({ automatic_captions: { ja: [], en: [] } }), null);
+  assert.equal(pickCaptions({ subtitles: { ja: [], en: [] } }), null);
 });
 
 test("an article is reduced to its own text and links", () => {

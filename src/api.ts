@@ -53,10 +53,14 @@ export async function api<T>(
       await loadConfig();
       return api<T>(url, method, body, false, signal);
     }
-    throw new Error(
-      value.error === "stale-token"
-        ? "TalkWeave was restarted. Reload this page and try again."
-        : value.error || "Something went wrong.",
+    // The status tells a caller that retries whether trying again can help.
+    throw Object.assign(
+      new Error(
+        value.error === "stale-token"
+          ? "TalkWeave was restarted. Reload this page and try again."
+          : value.error || "Something went wrong.",
+      ),
+      { status: res.status },
     );
   }
   return res.json();

@@ -468,6 +468,7 @@ export function Sources({
             title={s.title}
             autoStart={auto}
             append={!!s.audio}
+            room={LIMITS.audioSeconds - (s.audio?.duration ?? 0)}
             disabled={actions.locked && !recording}
             canAsk={config.configured}
             onActive={setRecording}

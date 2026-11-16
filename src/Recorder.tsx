@@ -74,6 +74,7 @@ export function Recorder({
   title,
   autoStart,
   append,
+  room,
   disabled,
   canAsk,
   onActive,
@@ -88,6 +89,8 @@ export function Recorder({
   autoStart: boolean;
   /** This recording continues an earlier one in the same notebook. */
   append: boolean;
+  /** Seconds of audio this notebook can still take. */
+  room: number;
   disabled: boolean;
   /** A key is set, so a question can be asked while listening. */
   canAsk: boolean;
@@ -105,6 +108,10 @@ export function Recorder({
   const [text, setText] = useState("");
   const [flagged, setFlagged] = useState(0);
   const [recovered, setRecovered] = useState(false);
+  // Another tab has this notebook's recorder; this one waits its turn.
+  const [elsewhere, setElsewhere] = useState(false);
+  // The app refused the recording itself, so sending it again cannot help.
+  const [refused, setRefused] = useState(false);
   const [url, setUrl] = useState("");
   // Ask: closed and silent until the person opens it and presses something.
   const [askOpen, setAskOpen] = useState(false);
@@ -273,6 +280,7 @@ export function Recorder({
       return;
     }
     transition("saving");
+    setRefused(false);
     window.clearTimeout(retry.current);
     try {
       await pending.current;
@@ -304,20 +312,29 @@ export function Recorder({
       callbacks.current.onDone();
     } catch (error) {
       if (!mounted.current) return;
+      // The notebook is full or gone, or the file was turned down: the same
+      // upload would be turned down again, so stop and say what to do.
+      const final = [400, 404, 413].includes(
+        (error as { status?: number })?.status ?? 0,
+      );
+      setRefused(final);
       setMessage(
         (error instanceof Error
           ? error.message
           : "Couldn't save the recording.") +
-          " Your audio is safe in this browser and will be saved as soon as the app responds.",
+          (final
+            ? " Your audio is still in this browser. Download a copy to keep it, then discard it here."
+            : " Your audio is safe in this browser and will be saved as soon as the app responds."),
       );
       setUrl((old) => {
         if (old) URL.revokeObjectURL(old);
         return URL.createObjectURL(recordingFile());
       });
       transition("failed");
-      retry.current = window.setTimeout(() => {
-        if (mounted.current && stateRef.current === "failed") void upload();
-      }, 5000);
+      if (!final)
+        retry.current = window.setTimeout(() => {
+          if (mounted.current && stateRef.current === "failed") void upload();
+        }, 5000);
     }
   }
 
@@ -326,31 +343,57 @@ export function Recorder({
     // React runs effects twice in development; only the surviving run may
     // touch the microphone.
     let current = true;
-    void readRecording(sessionId)
-      .then((result) => {
-        if (!current) return;
-        if (result.draft && result.chunks.length) {
-          // Audio from a tab that closed, crashed or reloaded mid-recording.
-          draft.current = result.draft;
-          chunks.current = result.chunks;
-          duration.current = result.draft.elapsed;
-          setElapsed(result.draft.elapsed);
-          if (result.draft.status !== "ready") {
-            draft.current.interrupted = true;
-            draft.current.status = "interrupted";
-            setRecovered(true);
+    const recover = () =>
+      void readRecording(sessionId)
+        .then((result) => {
+          if (!current) return;
+          // Left by a tab that closed before the first second was stored.
+          if (result.draft && !result.chunks.length)
+            void deleteRecording(sessionId).catch(() => {});
+          if (result.draft && result.chunks.length) {
+            // Audio from a tab that closed, crashed or reloaded mid-recording.
+            draft.current = result.draft;
+            chunks.current = result.chunks;
+            duration.current = result.draft.elapsed;
+            setElapsed(result.draft.elapsed);
+            if (result.draft.status !== "ready") {
+              draft.current.interrupted = true;
+              draft.current.status = "interrupted";
+              setRecovered(true);
+            }
+            void upload();
+          } else {
+            transition("idle");
+            if (autoStart) void start();
           }
-          void upload();
-        } else {
+        })
+        .catch(() => {
+          if (!current) return;
           transition("idle");
           if (autoStart) void start();
-        }
-      })
-      .catch(() => {
-        if (!current) return;
-        transition("idle");
-        if (autoStart) void start();
-      });
+        });
+    // One tab at a time owns a notebook's recording. A second tab that
+    // "recovered" a draft still being written would save a short copy, and
+    // the full recording would then be taken for a repeat and dropped.
+    const waiting = new AbortController();
+    let unlock = () => {};
+    let slow = 0;
+    if (navigator.locks) {
+      slow = window.setTimeout(() => current && setElsewhere(true), 400);
+      void navigator.locks
+        .request(
+          `talkweave-recording-${sessionId}`,
+          { signal: waiting.signal },
+          () => {
+            window.clearTimeout(slow);
+            if (!current) return;
+            setElsewhere(false);
+            recover();
+            return new Promise<void>((done) => (unlock = done));
+          },
+        )
+        .catch(() => {});
+    } else recover();
     const unload = (e: BeforeUnloadEvent) => {
       if (BUSY.includes(stateRef.current)) {
         e.preventDefault();
@@ -375,6 +418,9 @@ export function Recorder({
     window.addEventListener("keydown", key);
     return () => {
       current = false;
+      window.clearTimeout(slow);
+      waiting.abort();
+      unlock();
       mounted.current = false;
       requestVersion.current++;
       window.clearTimeout(retry.current);
@@ -434,7 +480,9 @@ export function Recorder({
         // Rise at once, fall gently, so speech reads as movement, not flicker.
         setLevel((previous) => Math.max(Math.min(1, rms * 7), previous * 0.75));
       } else setLevel(0);
-      if (seconds >= LIMITS.audioSeconds - 1) {
+      // Two seconds short: the decoded audio can run a little longer than
+      // the stopwatch, and the notebook refuses anything over its limit.
+      if (seconds >= Math.min(LIMITS.audioSeconds, room) - 2) {
         warn(
           "That's the longest a single notebook can hold, so listening stopped.",
         );
@@ -524,6 +572,10 @@ export function Recorder({
         await ctx.resume();
       } catch {
         /* The level meter is a nicety; recording works without it. */
+      }
+      if (stale()) {
+        media.getTracks().forEach((t) => t.stop());
+        return void deleteRecording(sessionId).catch(() => {});
       }
       r.onstart = () => {
         duration.current = 0;
@@ -782,7 +834,14 @@ export function Recorder({
           </p>
         </div>
       ) : state === "loading" ? (
-        <div className="recorder-rest" />
+        <div className="recorder-rest">
+          {elsewhere && (
+            <p className="soft" role="status">
+              This notebook's recorder is open in another tab. Carry on there,
+              or close that tab to use this one.
+            </p>
+          )}
+        </div>
       ) : state === "idle" ? (
         <div className="recorder-rest">
           <button
@@ -842,9 +901,11 @@ export function Recorder({
         <div className="recorder-rest">
           <p className="recorder-clock small">{clock(elapsed)}</p>
           <div className="button-row">
-            <button className="primary" onClick={() => void upload()}>
-              Try again now
-            </button>
+            {!refused && (
+              <button className="primary" onClick={() => void upload()}>
+                Try again now
+              </button>
+            )}
             {url && (
               <a className="button" href={url} download={recordingFile().name}>
                 <Download size={16} />
