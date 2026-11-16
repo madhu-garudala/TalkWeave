@@ -5,13 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server/index.ts",
+    "dev:watch": "tsx watch --clear-screen=false server/index.ts",
     "build": "tsc --noEmit && vite build",
     "start": "NODE_ENV=production tsx server/index.ts",
     "test": "DATA_DIR=.test-data/unit tsx --test tests/*.test.ts",
     "test:e2e": "playwright test",
     "fixture": "tsx scripts/create-fixture.ts",
     "test:live": "tsx scripts/live-smoke.ts",
-    "test:offline": "tsx scripts/check-offline.ts",
     "format": "prettier --write src server shared scripts tests *.ts *.json index.html"
   },
   "dependencies": {

@@ -16,8 +16,13 @@ test("a duplicate server exits clearly without rewriting jobs or starting HMR", 
   const id = randomUUID();
   const file = path.join(data, id, "session.json");
   fs.mkdirSync(path.dirname(file));
+  // A notebook from the previous version, mid-job: starting properly would
+  // migrate it and mark the job as interrupted. A duplicate must do neither.
   const original = JSON.stringify({
     id,
+    title: "Left running",
+    createdAt: new Date().toISOString(),
+    photos: [],
     job: { status: "running", stage: "notes" },
   });
   fs.writeFileSync(file, original);
@@ -63,9 +68,10 @@ test("a duplicate server exits clearly without rewriting jobs or starting HMR", 
     assert.match(result.output, new RegExp(`port ${port} is already in use`));
     assert.doesNotMatch(
       result.output,
-      /TalkWeave: http|WebSocket server error/,
+      /TalkWeave is running|WebSocket server error/,
     );
     assert.equal(fs.readFileSync(file, "utf8"), original);
+    assert.deepEqual(fs.readdirSync(path.dirname(file)), ["session.json"]);
   } finally {
     occupied.close();
     fs.rmSync(data, { recursive: true, force: true });

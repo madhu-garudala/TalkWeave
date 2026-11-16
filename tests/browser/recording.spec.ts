@@ -1,5 +1,8 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
+import { slidePhoto } from "../../scripts/synthetic";
+import type { Session } from "../../shared/types";
 
+// Chrome's built-in fake microphone: a steady beep, no real audio device.
 test.use({
   launchOptions: {
     args: [
@@ -9,396 +12,371 @@ test.use({
   },
   permissions: ["microphone"],
 });
-async function newSession(
-  page: import("@playwright/test").Page,
-  request: import("@playwright/test").APIRequestContext,
-  title: string,
-) {
-  await page.goto("/");
-  const config = await (await request.get("/api/config")).json();
-  const s = await (
-    await request.post("/api/sessions", {
-      headers: { "X-TalkWeave-Token": config.token },
-      data: { title },
-    })
-  ).json();
-  await page.reload();
-  await page.getByLabel("Search sessions").fill(title);
-  await page.locator(".library-card").click();
-  await expect(
-    page.getByRole("button", { name: "Start recording", exact: true }),
-  ).toBeEnabled();
-  return { s, headers: { "X-TalkWeave-Token": config.token } };
-}
-async function chunkCount(page: import("@playwright/test").Page) {
-  return page
-    .locator(".recording-storage")
-    .textContent()
-    .then((text) => Number(text?.match(/(\d+) chunks/)?.[1] || 0));
-}
 
-test("device microphone records, pauses, survives offline upload failure, and enters the existing audio pipeline", async ({
+const sessionId = (page: Page) => /#\/s\/([0-9a-f-]{36})/.exec(page.url())![1];
+const load = async (page: Page) =>
+  (await (
+    await page.request.get(`/api/sessions/${sessionId(page)}`)
+  ).json()) as Session;
+const recorded = (page: Page) =>
+  page.getByRole("slider", { name: "Position in the recording" }).first();
+/** The one sign of recording on the page: a small button. It opens the controls. */
+const recButton = (page: Page) =>
+  page.getByRole("button", { name: "Recording", exact: true });
+const controls = (page: Page) =>
+  page.getByRole("group", { name: "Recording controls" });
+const openControls = async (page: Page) => {
+  if (!(await controls(page).isVisible()))
+    await page.getByTitle("Recording controls").click();
+  await expect(controls(page)).toBeVisible();
+};
+const clockSeconds = async (page: Page) => {
+  await openControls(page);
+  const [m, s] = (
+    (await page.getByLabel("Time recorded").textContent()) || "0:00"
+  )
+    .split(":")
+    .map(Number);
+  return m * 60 + s;
+};
+const photo = (name: string, buffer: Buffer) => ({
+  name,
+  mimeType: "image/jpeg",
+  buffer,
+});
+const slide = (title: string, takenAt?: number) =>
+  slidePhoto({ title, lines: ["A line of text"] }, takenAt);
+
+test("one press starts listening; it keeps going in the background and saves itself", async ({
   page,
-  request,
-  context,
-}, testInfo) => {
-  const { s, headers } = await newSession(
-    page,
-    request,
-    `Capture test ${Date.now()}`,
-  );
-  await page
-    .getByRole("button", { name: "Start recording", exact: true })
-    .click();
-  await expect(page.locator(".recording-status")).toHaveText("Recording");
-  await expect(
-    page.getByRole("button", { name: "New session", exact: true }),
-  ).toBeDisabled();
-  await expect.poll(() => chunkCount(page)).toBeGreaterThanOrEqual(2);
+}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Start listening" }).click();
+
+  // No title to type, no second button: it is already recording, and the
+  // page is a notepad with the cursor in it.
+  await expect(recButton(page)).toBeVisible();
+  const pad = page.getByRole("textbox", { name: "Your notes" });
+  await expect(pad).toBeFocused();
+  // Nothing on the page announces a recording: no clock, no meter, no
+  // "listening", and the tab title stays as it was. Only the small button.
+  await expect(page.getByLabel("Time recorded")).toHaveCount(0);
+  await expect(page.getByRole("meter")).toHaveCount(0);
+  // The notepad covers the whole window, so nothing behind it shows through.
+  expect(
+    await page.evaluate(() =>
+      [0.01, 0.5, 0.99].flatMap((x) =>
+        [0.01, 0.5, 0.99].map(
+          (y) =>
+            !!document
+              .elementFromPoint(innerWidth * x, innerHeight * y)
+              ?.closest(".notepad"),
+        ),
+      ),
+    ),
+  ).not.toContain(false);
+  const sheet = page.locator(".notepad");
+  await expect(sheet).not.toContainText(/listening/i);
+  expect((await sheet.innerText()).match(/record/gi)).toEqual(["Record"]);
+  expect(await page.title()).not.toMatch(/\d:\d\d|●|record|listen/i);
+  const button = (await recButton(page).boundingBox())!;
+  expect(button.height).toBeLessThanOrEqual(24);
+  expect(button.width).toBeLessThanOrEqual(96);
+
+  // The clock and the level are one click away, for the person at the keyboard.
+  await expect.poll(() => clockSeconds(page)).toBeGreaterThanOrEqual(1);
   await expect
     .poll(() => page.getByRole("meter").getAttribute("aria-valuenow"))
     .not.toBe("0");
-  await page
-    .getByRole("button", { name: "Pause recording", exact: true })
-    .click();
-  await expect(page.locator(".recording-status")).toHaveText("Paused");
-  const pausedClock = await page.locator(".recording-clock").textContent();
-  // A deliberate wall-clock gap is the behavior under test, not a processing wait.
-  await page.waitForTimeout(1200);
-  expect(await page.locator(".recording-clock").textContent()).toBe(
-    pausedClock,
-  );
-  await context.setOffline(true);
-  await page
-    .getByRole("button", { name: "Resume recording", exact: true })
-    .click();
-  await expect(page.locator(".recording-status")).toHaveText("Recording");
-  await expect.poll(() => chunkCount(page)).toBeGreaterThanOrEqual(4);
-  await page.screenshot({
-    path: testInfo.outputPath("recording-dark.png"),
-    fullPage: true,
-  });
-  await page
-    .getByRole("button", { name: "Stop recording", exact: true })
-    .click();
-  await expect(
-    page.getByRole("heading", { name: "Your recording is ready." }),
-  ).toBeVisible();
-  await page
-    .getByRole("button", { name: "Save to session", exact: true })
-    .click();
-  await expect(page.locator(".recorder-message")).toBeVisible();
-  await expect(
-    page.getByRole("link", { name: "Download audio" }),
-  ).toBeVisible();
-  await context.setOffline(false);
-  // Lose the response after the server commits. Retrying must reuse that audio.
-  await page.route(`**/api/sessions/${s.id}/audio`, async (route) => {
-    const response = await route.fetch();
-    expect(response.ok()).toBe(true);
-    await route.abort("failed");
-  });
-  await page
-    .getByRole("button", { name: "Save to session", exact: true })
-    .click();
-  await expect(
-    page.getByRole("button", { name: "Save to session", exact: true }),
-  ).toBeEnabled();
-  const committed = await (await request.get(`/api/sessions/${s.id}`)).json();
-  expect(committed.audio).toBeTruthy();
-  await page.unroute(`**/api/sessions/${s.id}/audio`);
-  await page
-    .getByRole("button", { name: "Save to session", exact: true })
-    .click();
-  await expect(
-    page.getByText("Source recording", { exact: true }),
-  ).toBeVisible();
-  const value = await (await request.get(`/api/sessions/${s.id}`)).json();
-  expect(value.audio.sha256).toBe(committed.audio.sha256);
-  expect(value.evidenceRevision).toBe(committed.evidenceRevision);
-  expect(value.audio.duration).toBeGreaterThan(3);
-  expect(value.capture.intervals).toHaveLength(2);
-  expect(value.recordingSegments).toHaveLength(2);
-  expect(
-    Date.parse(value.recordingSegments[1].wallStart) -
-      Date.parse(value.recordingSegments[0].wallEnd),
-  ).toBeGreaterThan(1000);
-  expect(value.capture.interrupted).toBe(false);
-  const audio = page.locator(".audio-dock audio");
-  await expect
-    .poll(() => audio.evaluate((a: HTMLAudioElement) => a.readyState))
-    .toBeGreaterThan(0);
-  await audio.evaluate((a: HTMLAudioElement) => a.play());
-  await expect
-    .poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime))
-    .toBeGreaterThan(0);
-  // Existing import/processing is the same path. Tests intentionally have no API key.
-  await expect(
-    page.getByRole("button", { name: "Create my notebook" }),
-  ).toBeDisabled();
-  expect(
-    (await request.delete(`/api/sessions/${s.id}`, { headers })).ok(),
-  ).toBe(true);
-});
+  // Typing closes nothing and loses nothing; clicking the page puts the controls away.
+  await pad.click();
+  await expect(controls(page)).toBeHidden();
+  await pad.pressSequentially("quantize to 4 bits");
+  await pad.press("Enter");
+  const firstLineBy = await clockSeconds(page);
+  await pad.click();
 
-test("saved chunks recover after reload and decode as a complete ordered stream", async ({
-  page,
-  request,
-}) => {
-  const { s, headers } = await newSession(
-    page,
-    request,
-    `Recovery test ${Date.now()}`,
-  );
-  await page
-    .getByRole("button", { name: "Start recording", exact: true })
-    .click();
-  await expect.poll(() => chunkCount(page)).toBeGreaterThanOrEqual(2);
-  page.on("dialog", (dialog) => void dialog.accept());
-  await page.reload();
-  await page.getByLabel("Search sessions").fill(s.title);
-  await page.locator(".library-card").click();
-  await expect(
-    page.getByRole("heading", { name: "Your recording is ready." }),
-  ).toBeVisible();
-  await expect(
-    page.getByText(/Recovered saved chunks after an interruption/),
-  ).toBeVisible();
-  await page
-    .getByRole("button", { name: "Save to session", exact: true })
-    .click();
-  await expect(
-    page.getByText("Source recording", { exact: true }),
-  ).toBeVisible();
-  const value = await (await request.get(`/api/sessions/${s.id}`)).json();
-  expect(value.audio.duration).toBeGreaterThan(1);
-  expect(value.capture.interrupted).toBe(true);
-  expect(value.recordingSegments).toEqual([]);
-  expect(value.capture.warnings.join(" ")).toContain("manual photo alignment");
-  expect(
-    (await request.delete(`/api/sessions/${s.id}`, { headers })).ok(),
-  ).toBe(true);
-});
-
-test("microphone denial never shows an active recording", async ({
-  page,
-  request,
-}) => {
-  await page.addInitScript(() => {
-    navigator.mediaDevices.getUserMedia = async () => {
-      throw new DOMException("Denied for test", "NotAllowedError");
-    };
-  });
-  const { s, headers } = await newSession(
-    page,
-    request,
-    `Denied mic test ${Date.now()}`,
-  );
-  await page
-    .getByRole("button", { name: "Start recording", exact: true })
-    .click();
-  await expect(page.getByText(/Microphone access was denied/)).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Start recording", exact: true }),
-  ).toBeEnabled();
-  await expect(
-    page.getByRole("button", { name: "Stop recording", exact: true }),
-  ).toHaveCount(0);
-  expect(
-    (await request.delete(`/api/sessions/${s.id}`, { headers })).ok(),
-  ).toBe(true);
-});
-
-test("microphone loss stops capture and preserves available audio", async ({
-  page,
-  request,
-}) => {
-  await page.addInitScript(() => {
-    const original = navigator.mediaDevices.getUserMedia.bind(
-      navigator.mediaDevices,
-    );
-    navigator.mediaDevices.getUserMedia = async (constraints) => {
-      const stream = await original(constraints);
-      (window as any).captureTestTrack = stream.getAudioTracks()[0];
-      return stream;
-    };
-  });
-  const { s, headers } = await newSession(
-    page,
-    request,
-    `Disconnect test ${Date.now()}`,
-  );
-  await page
-    .getByRole("button", { name: "Start recording", exact: true })
-    .click();
-  await expect.poll(() => chunkCount(page)).toBeGreaterThanOrEqual(1);
+  // Switching to another tab or app must not stop it.
   await page.evaluate(() => {
-    const track = (window as any).captureTestTrack as MediaStreamTrack;
-    track.stop();
-    // Track.stop does not itself emit ended; hardware removal does.
-    track.dispatchEvent(new Event("ended"));
+    Object.defineProperty(document, "visibilityState", {
+      value: "hidden",
+      configurable: true,
+    });
+    Object.defineProperty(document, "hidden", {
+      value: true,
+      configurable: true,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
   });
-  await expect(
-    page.getByRole("heading", { name: "Your recording is ready." }),
-  ).toBeVisible();
-  await expect(
-    page.getByText(/microphone disconnected|Recording ended unexpectedly/),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Stop recording", exact: true }),
-  ).toHaveCount(0);
-  await page
-    .getByRole("button", { name: "Save to session", exact: true })
-    .click();
-  await expect(
-    page.getByText("Source recording", { exact: true }),
-  ).toBeVisible();
-  const value = await (await request.get(`/api/sessions/${s.id}`)).json();
-  expect(value.capture.interrupted).toBe(true);
-  expect(value.recordingSegments).toEqual([]);
-  expect(
-    (await request.delete(`/api/sessions/${s.id}`, { headers })).ok(),
-  ).toBe(true);
-});
-
-test("storage exhaustion stops recording and keeps an in-tab download", async ({
-  page,
-  request,
-}) => {
-  await page.addInitScript(() => {
-    const put = IDBObjectStore.prototype.put;
-    IDBObjectStore.prototype.put = function (
-      ...args: Parameters<IDBObjectStore["put"]>
-    ) {
-      if (this.name === "chunks") {
-        this.transaction.abort();
-        throw new DOMException("Storage full for test", "QuotaExceededError");
-      }
-      return put.apply(this, args);
-    };
-  });
-  const { s, headers } = await newSession(
-    page,
-    request,
-    `Storage test ${Date.now()}`,
-  );
-  await page
-    .getByRole("button", { name: "Start recording", exact: true })
-    .click();
-  await expect(
-    page.getByRole("heading", { name: "Your recording is ready." }),
-  ).toBeVisible();
-  await expect(page.getByText(/Browser storage could not save/)).toBeVisible();
-  await expect(page.locator(".recording-status")).toHaveText(
-    "Download to keep your audio",
-  );
-  const downloadEvent = page.waitForEvent("download");
-  await page.getByRole("link", { name: "Download audio" }).click();
-  const download = await downloadEvent;
-  expect(await download.failure()).toBeNull();
-  expect(
-    await page.evaluate(() =>
-      document.querySelector("audio")?.src.startsWith("blob:"),
-    ),
-  ).toBe(true);
-  expect(
-    (await request.delete(`/api/sessions/${s.id}`, { headers })).ok(),
-  ).toBe(true);
-});
-
-test("cancelling a permission request stops a microphone granted late", async ({
-  page,
-  request,
-}) => {
-  await page.addInitScript(() => {
-    const original = navigator.mediaDevices.getUserMedia.bind(
-      navigator.mediaDevices,
-    );
-    navigator.mediaDevices.getUserMedia = async (constraints) => {
-      const stream = await original(constraints);
-      (window as any).captureTestTrack = stream.getAudioTracks()[0];
-      await new Promise<void>((resolve) => {
-        (window as any).grantTestMic = resolve;
-      });
-      return stream;
-    };
-  });
-  const { s, headers } = await newSession(
-    page,
-    request,
-    `Cancel mic test ${Date.now()}`,
-  );
-  await page
-    .getByRole("button", { name: "Start recording", exact: true })
-    .click();
+  const hiddenAt = await clockSeconds(page);
   await expect
-    .poll(() => page.evaluate(() => typeof (window as any).grantTestMic))
-    .toBe("function");
-  await page.getByRole("button", { name: "Cancel request" }).click();
-  await page.evaluate(() => (window as any).grantTestMic());
+    .poll(() => clockSeconds(page))
+    .toBeGreaterThanOrEqual(hiddenAt + 2);
+  await expect(recButton(page)).toBeVisible();
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", {
+      value: "visible",
+      configurable: true,
+    });
+    Object.defineProperty(document, "hidden", {
+      value: false,
+      configurable: true,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+
+  await openControls(page);
+  await page.getByRole("button", { name: /Flag this moment/ }).click();
+  await expect(
+    page.getByRole("button", { name: /Flag this moment/ }),
+  ).toContainText("1");
+
+  // A pause is a gap in the recording, not lost time.
+  await page.getByRole("button", { name: "Pause" }).click();
+  await expect(
+    page.getByRole("button", { name: "Paused", exact: true }),
+  ).toBeVisible();
+  const pausedAt = await clockSeconds(page);
+  await page.waitForTimeout(1300);
+  expect(await clockSeconds(page)).toBe(pausedAt);
+  await page.getByRole("button", { name: "Resume" }).click();
+  await expect(recButton(page)).toBeVisible();
+
+  // A second line, written later, is kept with its own moment.
   await expect
-    .poll(() =>
-      page.evaluate(() => (window as any).captureTestTrack.readyState),
-    )
-    .toBe("ended");
+    .poll(() => clockSeconds(page))
+    .toBeGreaterThanOrEqual(pausedAt + 1);
+  const secondLineFrom = await clockSeconds(page);
+  await pad.click();
+  await pad.pressSequentially("ask about evals");
+
+  // Dimmed, the screen shows no words about recording at all.
+  await openControls(page);
+  await page.getByRole("button", { name: "Dim the screen" }).click();
+  const dimmed = page.getByRole("button", { name: "Leave dimmed screen" });
+  await expect(dimmed).toBeVisible();
+  await expect(dimmed).not.toContainText(/listen|record|\d:\d\d/i);
+  await dimmed.click();
+  // Back on the notepad with the cursor where it was.
+  await expect(pad).toBeFocused();
+  await expect(pad).toHaveValue("quantize to 4 bits\nask about evals");
+  await expect
+    .poll(() => clockSeconds(page))
+    .toBeGreaterThanOrEqual(pausedAt + 2);
+
+  // Finishing saves by itself.
+  await openControls(page);
+  await page.getByRole("button", { name: "Finish" }).click();
+  await expect(recorded(page)).toBeVisible({ timeout: 30_000 });
+  let s = await load(page);
+  expect(s.audio!.duration).toBeGreaterThan(4);
+  expect(s.startSource).toBe("capture");
+  expect(s.recordingSegments).toHaveLength(2);
+  expect(s.marks).toHaveLength(1);
+  // What was typed is kept, each line at the moment it was begun.
+  expect(s.typed.map((n) => n.text)).toEqual([
+    "quantize to 4 bits",
+    "ask about evals",
+  ]);
+  expect(s.typed[0].at).toBeLessThanOrEqual(firstLineBy + 1);
+  expect(s.typed[1].at).toBeGreaterThanOrEqual(secondLineFrom);
+  expect(s.typed[1].at).toBeLessThan(s.audio!.duration);
   await expect(
-    page.getByRole("button", { name: "Start recording", exact: true }),
-  ).toBeEnabled();
-  await expect(
-    page.getByRole("button", { name: "Stop recording", exact: true }),
-  ).toHaveCount(0);
+    page.getByRole("list", { name: "Typed while listening" }),
+  ).toContainText("ask about evals");
+  expect(s.audio!.peaks.length).toBeGreaterThan(50);
+  expect(s.captureWarnings).toEqual([]);
+  // The stretch after the pause starts later on the wall clock than it does in the audio.
+  const [first, second] = s.recordingSegments;
+  expect(second.mediaStart).toBeCloseTo(first.mediaEnd, 1);
   expect(
-    (await request.delete(`/api/sessions/${s.id}`, { headers })).ok(),
-  ).toBe(true);
+    Date.parse(second.wallStart) - Date.parse(first.wallEnd),
+  ).toBeGreaterThan(1000);
+
+  // Photos find their place from the time they were taken.
+  const start = Math.ceil(Date.parse(s.recordingStart!) / 1000) * 1000;
+  await page
+    .getByLabel("Photo files")
+    .setInputFiles([
+      photo("IMG_0002.jpg", await slide("Second slide", start + 2000)),
+      photo("IMG_0001.jpg", await slide("First slide", start + 1000)),
+      photo("screenshot.jpg", await slide("A screenshot")),
+      photo(
+        "IMG_0000.jpg",
+        await slide("The venue, an hour earlier", start - 3600_000),
+      ),
+    ]);
+  const grid = page.locator(".photo-grid li");
+  await expect(grid).toHaveCount(4);
+  s = await load(page);
+  const at = (name: string) => s.photos.find((p) => p.name === name)!.placement;
+  expect(at("IMG_0001.jpg").at).toBeCloseTo(
+    (start + 1000 - Date.parse(s.recordingStart!)) / 1000,
+    1,
+  );
+  expect(at("IMG_0002.jpg").at).toBeCloseTo(
+    (start + 2000 - Date.parse(s.recordingStart!)) / 1000,
+    1,
+  );
+  expect(at("screenshot.jpg")).toMatchObject({ at: null, reason: "no-time" });
+  expect(at("IMG_0000.jpg")).toMatchObject({ at: null, reason: "before" });
+  // Shown in the order taken, whatever order they were added in.
+  await expect(grid.nth(0)).toContainText("Before");
+  await expect(grid.nth(1)).toContainText("0:0");
+  await expect(grid.nth(3)).toContainText("No time");
+  await expect(page.getByText("2 placed by the time taken")).toBeVisible();
+  await expect(page.locator(".pin")).toHaveCount(2);
+
+  // The same photo twice is refused without disturbing the rest.
+  await page
+    .getByLabel("Photo files")
+    .setInputFiles([photo("again.jpg", await slide("A screenshot"))]);
+  await expect(page.getByText(/again\.jpg: Already added/)).toBeVisible();
+  await expect(grid).toHaveCount(4);
+
+  // A photo with no timestamp can be put in place by ear.
+  await grid.nth(3).getByRole("button").click();
+  const viewer = page.getByRole("dialog");
+  await expect(viewer).toContainText("carries no capture time");
+  await viewer.getByRole("button", { name: /Put this photo at 0:00/ }).click();
+  await expect(viewer).toContainText("You placed this at 0:00.");
+  page.once("dialog", (d) => void d.accept());
+  await viewer.getByRole("button", { name: "Remove this photo" }).click();
+  await expect(grid).toHaveCount(3);
+  await page.keyboard.press("Escape");
+
+  // Everything survives a reload, and the address leads back here.
+  await page.reload();
+  await expect(recorded(page)).toBeVisible();
+  await expect(grid).toHaveCount(3);
+  // No key is configured in this test server: weaving says so instead of failing.
+  await expect(
+    page.getByRole("button", { name: "Weave my notes" }),
+  ).toBeDisabled();
+  await expect(page.getByText(/Weaving needs an OpenAI key/)).toBeVisible();
+  expect(errors).toEqual([]);
 });
 
-test("an outdated server explains attachment failure and retained audio saves after readiness returns", async ({
+test("closing or reloading the page mid-recording loses nothing", async ({
   page,
-  request,
 }) => {
-  const { s, headers } = await newSession(
-    page,
-    request,
-    `Old server test ${Date.now()}`,
+  await page.goto("/");
+  await page.getByRole("button", { name: "Start listening" }).click();
+  await expect(recButton(page)).toBeVisible();
+  await page
+    .getByRole("textbox", { name: "Your notes" })
+    .pressSequentially("typed before the page went away");
+  await expect
+    .poll(() => clockSeconds(page), { timeout: 15_000 })
+    .toBeGreaterThanOrEqual(3);
+  page.on("dialog", (d) => void d.accept());
+  await page.reload();
+  // The audio captured so far is found in the browser and saved to the notebook.
+  await expect(recorded(page)).toBeVisible({ timeout: 30_000 });
+  const s = await load(page);
+  expect(s.audio!.duration).toBeGreaterThan(2);
+  expect(s.audio!.parts).toHaveLength(1);
+  expect(s.typed.map((n) => n.text)).toEqual([
+    "typed before the page went away",
+  ]);
+
+  // "Listen some more" adds to the same recording rather than replacing it.
+  await page.getByRole("button", { name: "Listen some more" }).click();
+  await expect(recButton(page)).toBeVisible();
+  await page
+    .getByRole("textbox", { name: "Your notes" })
+    .pressSequentially("typed in the second part");
+  await expect.poll(() => clockSeconds(page)).toBeGreaterThanOrEqual(2);
+  await page.getByRole("button", { name: "Finish" }).click();
+  await expect
+    .poll(async () => (await load(page)).audio!.parts.length, {
+      timeout: 30_000,
+    })
+    .toBe(2);
+  const joined = await load(page);
+  expect(joined.audio!.duration).toBeGreaterThan(s.audio!.duration + 1.5);
+  expect(joined.recordingSegments.length).toBeGreaterThanOrEqual(2);
+  // Lines typed in the second part sit after the first part's audio.
+  expect(joined.typed).toHaveLength(2);
+  expect(joined.typed[1].text).toBe("typed in the second part");
+  expect(joined.typed[1].at).toBeGreaterThanOrEqual(s.audio!.duration);
+  expect(joined.recordingSegments.at(-1)!.mediaEnd).toBeCloseTo(
+    joined.audio!.duration,
+    0,
   );
-  await page
-    .getByRole("button", { name: "Start recording", exact: true })
-    .click();
-  await expect.poll(() => chunkCount(page)).toBeGreaterThanOrEqual(1);
-  await page
-    .getByRole("button", { name: "Stop recording", exact: true })
-    .click();
-  await expect(
-    page.getByRole("button", { name: "Save to session", exact: true }),
-  ).toBeEnabled();
-  await page.route("**/api/config", async (route) => {
-    const response = await route.fetch();
-    const config = await response.json();
-    delete config.captureVersion;
-    config.token = "stale-before-server-restart";
-    await route.fulfill({ response, json: config });
+
+  // Back on the home page the notebook is listed with what it holds.
+  await page.getByRole("button", { name: "Notebooks" }).click();
+  await expect(page.locator(".notebooks li").first()).toContainText(
+    "Ready to weave",
+  );
+});
+
+test("a recording made elsewhere can be brought in and lined up with photos", async ({
+  page,
+}) => {
+  // Five seconds of silence in a WAV: no timestamp inside, like most exports.
+  const seconds = 5;
+  const wav = Buffer.alloc(44 + 16000 * 2 * seconds);
+  wav.write("RIFF");
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(16000, 24);
+  wav.writeUInt32LE(32000, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(wav.length - 44, 40);
+
+  await page.goto("/");
+  await page.getByLabel("Recording file").setInputFiles({
+    name: "voice-memo.wav",
+    mimeType: "audio/wav",
+    buffer: wav,
   });
-  let uploads = 0;
-  page.on("request", (r) => {
-    if (r.url().endsWith(`/sessions/${s.id}/audio`)) uploads++;
-  });
+  await expect(recorded(page)).toBeVisible({ timeout: 30_000 });
+  expect((await load(page)).startSource).toBeNull();
+
+  const taken = new Date(2026, 4, 12, 19, 30, 3).getTime();
   await page
-    .getByRole("button", { name: "Save to session", exact: true })
+    .getByLabel("Photo files")
+    .setInputFiles([photo("IMG_1.jpg", await slide("Only slide", taken))]);
+  await expect(page.locator(".photo-grid li")).toHaveCount(1);
+  // Nothing says when the recording began, so the app asks instead of guessing.
+  await expect(page.getByText("When did this recording start?")).toBeVisible();
+  await expect(page.locator(".photo-grid li")).toContainText("Unplaced");
+  await page.getByLabel("Recording start time").fill("2026-05-12T19:30:00");
+  await page.getByRole("button", { name: "Set start" }).click();
+  await expect(page.locator(".photo-grid li")).toContainText("0:03");
+
+  // If the phone's clock was off, one photo lined up by ear corrects them all.
+  await page.locator(".photo-grid li").getByRole("button").click();
+  const viewer = page.getByRole("dialog");
+  await expect(viewer).toContainText("0:03 into the recording");
+  await viewer.getByRole("slider").press("Home");
+  await viewer
+    .getByRole("button", { name: "Shift all photos to match" })
     .click();
+  await expect(viewer).toContainText("0:00 into the recording");
+  const s = await load(page);
+  expect(s.deviceOffset).toBe(-3);
+  expect(s.photos[0].placement).toMatchObject({ at: 0, source: "clock" });
+  await page.keyboard.press("Escape");
+
+  // The automatic name can be replaced with a real one.
+  await page.getByTitle("Rename this notebook").click();
+  await page.getByLabel("Notebook name").fill("Voice memo from the May meetup");
+  await page.getByLabel("Notebook name").press("Enter");
+  await page.getByRole("button", { name: "Notebooks" }).click();
   await expect(
-    page.getByText(/Your browser recording is retained/),
-  ).toBeVisible();
-  expect(uploads).toBe(0);
-  await expect(
-    page.getByRole("link", { name: "Download audio" }),
-  ).toBeVisible();
-  await page.unroute("**/api/config");
-  await page
-    .getByRole("button", { name: "Save to session", exact: true })
-    .click();
-  await expect(page.getByText(/Attached to this session/)).toBeVisible();
-  expect(uploads).toBe(1);
-  expect(
-    (await request.delete(`/api/sessions/${s.id}`, { headers })).ok(),
-  ).toBe(true);
+    page
+      .locator(".notebooks li")
+      .filter({ hasText: "Voice memo from the May meetup" })
+      .first(),
+  ).toContainText("1 photo");
 });

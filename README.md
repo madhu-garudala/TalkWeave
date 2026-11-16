@@ -1,108 +1,124 @@
 # TalkWeave
 
-Turn recordings of in-person technical talks and ordinary camera photos into detailed, illustrated, searchable notes with traceable evidence. Local-first capture and import prototype with a searchable notebook library, dark and light themes, and responsive evidence review. **No hosted deployment or account system.**
+Lightning talks pack a lot into three minutes. You can listen properly or you can take notes, not both.
 
-## Run locally
+TalkWeave listens in the background while you watch. You snap slides with your phone's own camera, as you would anyway. Afterwards you drop the photos in, and TalkWeave uses **when each photo was taken** to place it in the recording, then writes your notes talk by talk, with each photo next to what was being said at that moment.
 
-Requirements: Node.js 22.12+ (tested on 26.13), npm, and `ffmpeg` / `ffprobe` on PATH. On macOS, `brew install ffmpeg`; on Debian/Ubuntu, `sudo apt-get install ffmpeg`.
+It also takes a talk that is already on the web: paste a link to a YouTube video (or any page that plays a video or a recording) and it writes the same notes from that.
+
+It runs on your own computer. There is no account and nothing is hosted.
+
+## Run it
+
+You need Node.js 22.12 or newer, and `ffmpeg` on your PATH (`brew install ffmpeg` on macOS, `sudo apt-get install ffmpeg` on Debian/Ubuntu). Bringing in a link also needs [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (`brew install yt-dlp`); everything else works without it.
 
 ```sh
 npm ci
-cp -n .env.example .env
-# Edit .env and set OPENAI_API_KEY. Keep this file private.
+cp -n .env.example .env   # then put your OpenAI key in .env
 npm run dev
 ```
 
-Open **http://127.0.0.1:3000**. The server binds to loopback only. `.env` takes precedence over inherited environment values; restart the server after changing it. Neither the key nor provider error payloads are sent to the browser. Vite hot reload covers the UI, not backend source changes. Run one copy in a regular terminal and keep it open; starting a second copy does not restart the first. The app and HMR share port 3000. If the port is occupied, stop the existing server in its terminal before starting again.
+Open **http://127.0.0.1:3000**.
 
-For a production-mode local preview:
+Recording and adding photos work without a key. Weaving (transcription and note writing) needs `OPENAI_API_KEY` in `.env`; restart after changing it. Run one copy at a time: a second copy refuses to start and says so.
+
+`npm run build && npm start` serves the built app the same way.
+
+## How to use it
+
+1. **Listen.** Press **Start listening** and allow the microphone. That is the only step: no title to type, nothing to save. The page becomes a plain notepad: type if you like, and each line is kept with the moment you wrote it. The only sign of the recording is a small **Recording** button in the corner; click it for the clock, the microphone level, **Pause**, **Flag this moment**, **Dim the screen** (blacks the page out in a dark room) and **Finish**. Use other tabs or apps freely; it keeps recording. Keep the window open and the laptop awake (closing the lid stops the microphone). The browser's own microphone indicator in the tab and the system's in the menu bar still show, as they should.
+2. **Snap.** Take photos of slides with your phone's normal camera. Nothing to install.
+3. **Finish.** The recording saves itself to the notebook.
+4. **Add photos**, whenever suits: AirDrop, cable, iCloud or Google Photos, then drag them in. JPEG, PNG and HEIC all work. Each photo appears on the recording's timeline at the moment it was taken.
+5. **Weave.** TalkWeave transcribes the recording, reads the photos, works out where each talk starts and ends, and writes notes for each one.
+6. **Read.** Every timestamp plays the recording from that point. Open the transcript alongside, search, correct anything, and add your own notes under each talk. What you typed while listening is there too, under the talk it was written during; it also tells the note-writer which moments mattered to you. Export a single web page (photos embedded), or a zip that also carries the audio.
+
+Already recorded the session on a phone or voice recorder? **Bring a recording** takes M4A, MP3, WAV, WebM, OGG, FLAC, AAC, CAF, MP4 or MOV.
+
+### From a link
+
+The talk is already online? Choose **From a link**, paste the address of the page it plays on, and press **Get the notes**. TalkWeave checks the page, downloads the sound, and goes straight on to transcribing and writing the notes; there is nothing else to press. A seven-minute video took about three minutes from paste to notes.
+
+- It works with YouTube and with the many other sites `yt-dlp` knows (Vimeo, podcast pages, conference archives), and with a direct link to an audio or video file.
+- Playlists, channels, live streams that have not ended, and videos that need a sign-in are refused.
+- **Pull the slides from the video** (on by default) also downloads the picture, keeps a frame each time it changes and then holds still, and places each at the second it came on screen. The video itself is deleted afterwards. When the notes are woven, frames with nothing legible on them (the speaker, the room) are dropped. Up to 40 frames; each one is read by the model like a photo, so a long talk with many slides costs more. Untick it to use the sound alone.
+- **Use its captions instead of transcribing** (off by default) takes the page's own captions as the transcript when it has them in the talk's language: faster and free, but captions name no speakers and vary in quality. Without usable captions the recording is transcribed as usual.
+- If you took screenshots, add them under **Your photos**: a recording from the web has no clock to line pictures up against, so each is placed by what it shows.
+- A page with nothing to play but text to read (an article, a blog post, a write-up) becomes a **brief** instead: a summary, the substance section by section, a few quotes and the links worth following. A brief has no recording, timeline or photos. If the page can't be fetched (a sign-in, a paywall, text drawn by scripts), choose **Or paste an article's text**.
+- Sites change, and YouTube in particular breaks downloaders now and then. If a link that plays in your browser can't be brought in, `brew upgrade yt-dlp` is the first thing to try.
+- Fetch only what you are allowed to.
+
+### Asking a question while listening
+
+While it records, the foot of the notepad has a small **Ask a question**. It does nothing until you open it and press a button inside. Then it sends the recent part of the recording (the last 3 minutes by default; 5 minutes or everything so far if you choose) to OpenAI to be transcribed, and either suggests two or three questions you could put to the speaker, or answers a short question of your own from what was just said. This is the one thing that sends audio before you press Weave, and it happens only on that press.
+
+- The answer comes from a rough transcript of a few minutes: names and numbers may be misheard. It says so, and it can be copied into your notes as lines of your own.
+- A second question sends only the audio since the last one.
+- What you asked is kept with the recording and shown later under the talk it was asked during. The transcript made for it is thrown away; Weave makes its own.
+- It needs a key, and is only there while listening: not for imported recordings or links.
+
+### How photos find their place
+
+- A recording made in TalkWeave knows exactly when it started and where any pauses fall. A photo's EXIF capture time is mapped straight onto it. A photo taken during a pause sits at the pause.
+- Photos keep their capture time only if the original file reaches the computer. Screenshots, and photos forwarded through chat apps, usually lose it. Those are matched by **what they show** against what was said, and marked as such.
+- An imported recording uses the start time stored in the file if there is one; otherwise TalkWeave asks. Upload and file-modified times are never used.
+- If the phone's clock and the laptop's disagree: open any photo, move the playhead to the moment that slide is discussed, and choose **Shift all photos to match**. One photo corrects them all. **Put this photo at…** moves only that photo.
+
+### If something goes wrong while listening
+
+- The audio is written to the browser's storage every second. If the tab closes, crashes or reloads, open the notebook again in the same browser and it is recovered and saved.
+- If saving fails (for example the app was stopped), the page keeps retrying and offers a download of the audio.
+- If the computer sleeps, the gap is recorded as a pause so later photos still line up.
+- The recording stays tied to the address you used: `localhost:3000` and `127.0.0.1:3000` have separate browser storage.
+
+## Limits
+
+|                   |                                                                                                                                         |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Recording         | Up to 3 hours per notebook, in as many parts as you like ("Listen some more" appends). Imported files up to 400 MB.                     |
+| Links             | One video or recording per notebook, up to 3 hours. No playlists, live streams or pages behind a sign-in. Up to 40 slides from a video. |
+| Briefs            | One page per notebook: up to 4 MB of page and 150,000 characters of text. Pages with under 600 characters of text are refused.          |
+| Photos            | Up to 60 per notebook, 40 MB each. Exact duplicates are skipped. HEIC is converted with `sips` on macOS or `ffmpeg` elsewhere.          |
+| Privacy of photos | Originals stay on disk untouched. The copies shown, sent for reading and exported are resized and carry no EXIF or GPS data.            |
+
+## What leaves your computer
+
+Nothing, until you press **Weave**, bring in a link, or press a button under **Ask a question** while listening (which sends the recent audio then, not later). A page that becomes a brief is fetched by TalkWeave itself and its text is sent to be summarised. Weaving sends the audio and the resized photos to OpenAI with your key to be transcribed and read. A link is fetched from its site by `yt-dlp` on this computer, as your browser would, and is then woven without a further press when a key is set (`store: false` is set on note-writing requests; that is not a promise about OpenAI's retention). The key stays on the server side and is never sent to the browser or logged.
+
+Recordings, photos and notes live in `.data/` inside this folder. The server only listens on `127.0.0.1`, checks the Host and Origin of every request, and requires a per-run token for changes. There are no user accounts: do not expose it through a tunnel or a public address.
+
+**Record only where you are allowed to.**
+
+## Models and cost
+
+Set in `.env`:
+
+- `TRANSCRIPTION_MODEL=gpt-4o-transcribe-diarize` (default). Returns a timestamp for every sentence and tells speakers apart, which is what makes "what was being said when this photo was taken" precise. `whisper-1` also works (sentence timing, no speakers). `gpt-transcribe` returns text only, so TalkWeave falls back to cutting the audio into roughly 20-second pieces at pauses: usable, but coarser.
+- `NOTES_MODEL=gpt-6.1-sol` (default) reads the photos and writes the notes. Any model that accepts images and structured output will do; `gpt-6-astra` is the step up at about five times the price, `gpt-6.1-terra` the step down at half. The synthetic two-minute test session costs about 8 cents in all at list prices.
+- `TEST_BUDGET_USD=50` is a local guard, not a bill. Before every request TalkWeave adds a rough upper estimate (sized for the default models) to `.data/budget.json` and stops weaving once the total reaches this figure. Raise it, or delete that file, to carry on. Check real spending in your OpenAI dashboard.
+
+Finished work is saved as it lands. If weaving fails or you stop it, picking it up again does not repeat (or re-bill) the parts already done. Weaving again after adding photos re-uses the transcript.
+
+## Development
 
 ```sh
-npm run build
-npm start
+npm test          # timeline maths, weaving rules, media handling, export safety (no network)
+npm run test:e2e  # the app in headless Chrome with a fake microphone (no key, no network; the link tests
+                  # fetch from a throwaway local web server and are skipped if yt-dlp is missing; Ask and
+                  # briefs run against a stand-in for OpenAI on this computer)
+npm run build     # typecheck + production build
+npm run dev:watch # like dev, but restarts the server when server code changes
 ```
 
-The app stores sessions, original media, normalized playback audio, metadata-stripped display images, corrections, document revisions, and the test allowance ledger under `.data/` (or `DATA_DIR`). Run one server per data directory. `.env`, local sessions, generated fixtures, test results, and build output are ignored by Git.
-
-## Use the workflow
-
-1. Choose **New session** (or **Record or import**). Record directly with the device microphone, or import an existing audio file. Add slide photos after stopping capture. Files are saved locally before cloud processing. Set optional speaker/event metadata in session settings.
-2. Set the actual recording start with an explicit UTC offset (for example `2026-11-07T18:00:00-05:00`), or leave it unknown. **File modification/upload times are never treated as capture times.** Set an assumed photo offset only if EXIF lacks one. For a phone three minutes fast, use a device correction of `-180` seconds.
-3. If the audio combines recording intervals around pauses, enable the advanced interval editor. Each interval records absolute wall times and media offsets. Photos in gaps are unmatched; they are not assigned an exact audio counterpart.
-4. Select **Create my notebook**. Audio windows and photo analyses checkpoint independently. Cancel/resume or retry failed stages without reimporting or replacing corrections.
-5. Review detailed notes, transcript, and photos. Source chips play bounded evidence intervals. Correct technical terms or mark `[inaudible]` in the transcript. Adjust photo start/end seconds and save; manual matches survive new drafts and timing changes. Search applies to the active notebook view.
-6. Edit section text and add explicitly labeled personal notes. New generation creates a separate proposed draft; compare it before replacing the current document. Prior document revisions remain in local session history. Changes to sources flag existing notes as potentially stale.
-7. Export **portable HTML** and a **source manifest**, or download the **evidence ZIP**. Extract the ZIP before opening `index.html` so its relative audio file is available. Standalone HTML embeds images and transcript, clearly excludes audio, and contains no misleading playback buttons. Native browser Find searches the export.
-
-Record and upload only where permitted. Cloud processing sends audio windows and derived display images to OpenAI. Recording, local import, review, and export do not require a provider call. **Create my notebook** starts paid OpenAI processing using the server-side key.
-
-## Record from this device
-
-1. In a new session, select **Start recording** and allow microphone access. The elapsed timer and input-level meter show capture activity.
-2. Use **Pause recording**, **Resume recording**, and **Stop recording**. Keep the tab visible. Switching apps or hiding the tab pauses capture; return and explicitly resume. Screen-lock/background recording is not supported.
-3. Preview or **Download audio**, then **Save to session**. Confirm **Attached to this session**, add photos, and select **Create my notebook → Open notebook**. Captured audio goes through the same normalization, transcription, alignment, notes, and export pipeline as imported audio.
-
-For the exact recovery path and the verified recording-to-export run, see [recording troubleshooting and end-to-end results](docs/RECORDING_E2E.md). Browser drafts are tied to the original address: `localhost` and `127.0.0.1` have separate storage.
-
-The browser saves ordered audio chunks to IndexedDB approximately every second. If the page reloads, reopen the same session on the same browser and origin to recover saved chunks. The final unsaved portion can be lost; recovery is not a guarantee against device shutdown or browser eviction. If saving to the server fails, the local draft stays available for manual retry or download. There is no automatic background upload queue. Clearing site data deletes unsaved browser recordings. If storage fills, capture stops and the tab offers a download of the available audio; keep that tab open until you save it.
-
-Wall-clock intervals and elapsed media time are measured independently of chunk delivery. Pauses remain gaps for photo alignment. If recovered audio is interrupted or its decoded duration does not reconcile with the measured intervals, automatic clock alignment is withheld and a visible warning requests review. Recording ends at roughly two hours or 240 MB. The browser retains audio in memory as well as local storage; full-length memory/storage behavior still needs real-device testing.
-
-**Tested scope:** automated Google Chrome on macOS with a synthetic microphone, including pause/resume, interrupted reload, offline/retried saving, permission denial, simulated microphone loss, and simulated storage exhaustion. This is not physical-microphone or mobile reliability validation. The UI works at phone widths, but Safari/iPhone/Android capture, camera switching, and full-length sessions remain untested. Capture needs a supported browser at HTTPS or localhost; the current loopback-only development server cannot be opened from another phone. Use your computer's microphone for the local workflow.
-
-## Supported inputs and limits
-
-| Input | Current behavior |
-| --- | --- |
-| Audio | MP3, M4A, WAV, MP4, WebM, OGG, FLAC, MPEG, MPGA; one file/session, up to 250 MB and 120 minutes; verified by ffprobe and converted to mono 16 kHz MP3 for playback/processing. Original retained. |
-| Photos | JPEG and PNG; up to 30/session, 20 MB/photo, 60 megapixels; imported sequentially, so successful files survive a later file's error. Exact duplicates are detected by SHA-256. |
-| HEIC/HEIF | Not decoded in this release. In macOS Photos use **File → Export → Export Photos → JPEG**, preserving metadata when possible. If conversion loses capture metadata, use manual/content matching. Changing an extension is not conversion. |
-| EXIF | Original capture timestamp and timezone offset retained separately from user corrections. Missing offsets require a visible assumption. Display images are auto-oriented, resized to at most 1800 × 1800, and re-encoded without EXIF/GPS/XMP. |
-| Notes | 280,000 characters of structured evidence and 14,000 output tokens per generation. Oversized/refused/truncated results fail visibly without discarding evidence. |
-
-No silent HEIC fallback, invented capture times, calibrated-confidence claims, or automatic speaker identities. A source ID resolving is necessary but does not prove that the claim is supported; inspect the original evidence.
-
-## OpenAI models and test spending
-
-- `TRANSCRIPTION_MODEL=gpt-transcribe` is the documented current file-transcription model. Its documented JSON response has text without segment timing, so TalkWeave transcribes independently measured **30-second source windows** and labels that precision honestly. Boundaries can cut words; this is not word-level forced alignment or diarization.
-- Optional `TRANSCRIPTION_MODEL=whisper-1` requests `verbose_json` segment timestamps. Official documentation marks this model deprecated with shutdown on **February 26, 2027**. It is a compatibility option, not a long-term migration strategy.
-- `NOTES_MODEL=gpt-4.1-mini-2025-04-14` handles image observations and structured notes, with validated schemas and evidence IDs. It is a cost-conscious baseline; representative technical-talk quality has not yet been established.
-- `TEST_BUDGET_USD=50` is capped at $50 locally. Before each request, a durable ledger reserves a deliberately conservative allowance: **$0.10 per audio window, $0.25 per image, $1 per notes draft**. Reservations include failed/cancelled requests and are not automatically refunded. No SDK automatic retries. The ledger is **not billed usage or a guaranteed provider spending limit**; check the OpenAI project usage separately. Do not delete/reset it without reconciling actual spend. The intended full 120-minute/30-photo first pass reserves $32.50.
-- Responses requests set `store:false`; that is not a promise of zero provider retention. No tools are exposed to the model. Source content is treated as untrusted, and generated HTML is never executed.
-
-Official API references: [file transcription](https://developers.openai.com/api/docs/guides/speech-to-text), [current transcription workflow and legacy deprecations](https://developers.openai.com/api/docs/guides/transcription), [GPT-4.1 mini capabilities](https://developers.openai.com/api/docs/models/gpt-4.1-mini), [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs).
-
-## Fixtures and verification
-
-The **Explore the demo notebook** button creates explicitly labeled authored data: a 90-second silent WAV, two synthetic slides, a prepared transcript, and notes. The first photo deliberately starts at 60 seconds; correct it to **30–60 seconds**, reload, and confirm persistence. This fixture makes **no API calls** and is **not evidence of successful transcription**.
+A full run against OpenAI, on synthetic material:
 
 ```sh
-npm test             # timeline, evidence, export safety, metadata, retries/cancellation
-npm run build        # TypeScript + production frontend
-npm run test:e2e     # headless installed Google Chrome; isolated localhost:3100
-npm run test:offline # after e2e exits: file:// export and bundle, backend stopped
+npm run fixture   # builds a computer-voiced two-talk "meetup" and its slides (macOS `say` + ffmpeg)
+npm run test:live # Chrome hears it through a fake microphone; the app records, weaves and is checked
 ```
 
-Browser tests use `.test-data/browser`, explicitly skip `.env`, and disable the API key. They never make paid OpenAI calls. Install Google Chrome for these tests. Unit pipeline tests inject labeled provider doubles; they do not count as live integrations.
+`test:live` spends roughly ten cents on the key in `.env` and writes what it produced to `fixtures/generated/live-result/`. It checks that every photo lands in the right talk, that the photo without a timestamp is matched by content, and that the numbers in the talks survive into the notes.
 
-To prepare a repeatable synthetic speech test (macOS `say`, or Linux `espeak`, plus ffmpeg):
+The **sample notebook** on the home page is written by hand (silent audio, drawn slides). It is there to show how a woven notebook reads; it makes no API calls.
 
-```sh
-npm run fixture
-# With the app running and the intended key in .env:
-npm run test:live -- fixtures/generated/synthetic-talk.m4a fixtures/generated/slide-1.jpg fixtures/generated/slide-2.jpg
-```
-
-To test a permitted real talk, pass your actual audio and at least two photos instead. `test:live` uses the app API, saves the session and exports under `fixtures/generated/live-result`, and never prints keys. Set `TALKWEAVE_RESUME_SESSION=<saved-session-id>` to resume instead of reimporting. A synthetic speech pass validates the API pipeline but does not satisfy the real in-person-talk quality gate.
-
-See [architecture and risk decisions](docs/ARCHITECTURE.md) and [milestone verification / limitations](docs/PROGRESS.md).
-
-## Privacy and deployment boundary
-
-Localhost host/origin checks and a per-process mutation token block ordinary cross-origin browser writes and DNS rebinding. Media is served only from the session's enumerated assets, including byte-range audio playback. There is **no multi-user authentication or authorization**. Other software/users with access to this computer can access local data; do not expose this server through a tunnel, public bind, or hosted reverse proxy.
-
-Deleting a session cancels processing, waits for pending work to stop, removes its managed assets and revisions, and attempts to remove its recording draft in the current browser. Drafts in other browsers/origins are separate site data. It cannot remove previously downloaded exports or control provider/back-up retention. Exported display images have no GPS metadata; originals are deliberately excluded from both export modes. ZIP generation is buffered in memory and should be done one session at a time.
-
-## Next milestone
-
-First close the M1 real-talk evaluation gate with a consented recording and ordinary phone photos. Basic microphone capture, pause/resume, saved-chunk recovery, and explicit interruption handling are now implemented. Complete M2 with full-length real desktop/iPhone device testing, recording highlights, and an automatic offline upload queue. Do not advertise iPhone background recording until it has passed full-length, screen-lock, and camera-switching tests.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it fits together and [docs/PROGRESS.md](docs/PROGRESS.md) for what has and has not been verified.

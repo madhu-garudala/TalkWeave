@@ -1,5 +1,7 @@
 # Recording attachment diagnosis and end-to-end check
 
+> Historical note (November 8, 2026). This describes a bug in the earlier recorder and the screens it had then ("Save to session", "Create my notebook"). The recorder has since been rewritten: it saves by itself and retries on failure. See [PROGRESS.md](PROGRESS.md) for the current state.
+
 Verified November 8, 2026, against the actual local app at `http://127.0.0.1:3000`.
 
 ## What failed
@@ -36,18 +38,18 @@ If the app is stopped, run `npm run dev` in a regular terminal from the reposito
 
 ## Actual end-to-end verification
 
-| Step | Observed result |
-| --- | --- |
-| Create session and record through UI | Chrome MediaRecorder captured synthetic speech from a virtual microphone; timer/input activity, local chunks, stop and preview worked. |
-| Save against the old server | Reproduced the misleading HTTP 400 limit error with a small recording. Browser draft and backup download survived. |
-| Restart and recover the same draft | Reopened the same browser profile/session. The same captured audio attached, decoded to 52.380 seconds, played, and retained its capture interval. |
-| Photos and alignment | Imported two authored JPEG slides. Changed a deliberately wrong 40–50 second match to 8–28 seconds; correction persisted after reload and processing. |
-| Real OpenAI processing | Two timestamped transcription windows, two image analyses, four note sections and seven source-linked claims. No mock provider was used for this run. |
-| Content inspection | Notes retained queue decoupling, duplicate delivery/idempotency, the absence of throughput measurements, retry backoff/dead-letter handling, operational/eventual-consistency tradeoffs, rejection of exactly-once delivery, and unreadable-label uncertainty. Some points repeat across sections. |
-| Review | Search for idempotency and source-chip playback worked. Transcript and notes rendered in the app; no page exception was observed in the review steps. |
-| Exports | Downloaded standalone HTML, source manifest and evidence ZIP via the UI. A reload triggered by writing generated HTML exposed the watcher issue above; the subsequent regression test downloads all three without losing the dialog. |
-| Fully offline | Stopped the real port-3000 backend, opened exported files in Chrome with network disabled: images and all fragment links resolved; extracted ZIP audio played via `file://`. Restarted the corrected app afterward. |
-| Regression suite | 10 unit/startup tests and 10 browser tests passed, including outdated-server retry, duplicate-startup preservation, lost-response idempotency, offline save, chunk recovery, permissions, simulated microphone/storage loss, mobile UI, and three consecutive exports. Production build passed. |
+| Step                                 | Observed result                                                                                                                                                                                                                                                                                    |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Create session and record through UI | Chrome MediaRecorder captured synthetic speech from a virtual microphone; timer/input activity, local chunks, stop and preview worked.                                                                                                                                                             |
+| Save against the old server          | Reproduced the misleading HTTP 400 limit error with a small recording. Browser draft and backup download survived.                                                                                                                                                                                 |
+| Restart and recover the same draft   | Reopened the same browser profile/session. The same captured audio attached, decoded to 52.380 seconds, played, and retained its capture interval.                                                                                                                                                 |
+| Photos and alignment                 | Imported two authored JPEG slides. Changed a deliberately wrong 40–50 second match to 8–28 seconds; correction persisted after reload and processing.                                                                                                                                              |
+| Real OpenAI processing               | Two timestamped transcription windows, two image analyses, four note sections and seven source-linked claims. No mock provider was used for this run.                                                                                                                                              |
+| Content inspection                   | Notes retained queue decoupling, duplicate delivery/idempotency, the absence of throughput measurements, retry backoff/dead-letter handling, operational/eventual-consistency tradeoffs, rejection of exactly-once delivery, and unreadable-label uncertainty. Some points repeat across sections. |
+| Review                               | Search for idempotency and source-chip playback worked. Transcript and notes rendered in the app; no page exception was observed in the review steps.                                                                                                                                              |
+| Exports                              | Downloaded standalone HTML, source manifest and evidence ZIP via the UI. A reload triggered by writing generated HTML exposed the watcher issue above; the subsequent regression test downloads all three without losing the dialog.                                                               |
+| Fully offline                        | Stopped the real port-3000 backend, opened exported files in Chrome with network disabled: images and all fragment links resolved; extracted ZIP audio played via `file://`. Restarted the corrected app afterward.                                                                                |
+| Regression suite                     | 10 unit/startup tests and 10 browser tests passed, including outdated-server retry, duplicate-startup preservation, lost-response idempotency, offline save, chunk recovery, permissions, simulated microphone/storage loss, mobile UI, and three consecutive exports. Production build passed.    |
 
 The actual local notebook is **Recording E2E diagnosis — synthetic speech**, session `d2b9c06f-ff69-443f-acc6-715c5eabc431`. It remains available in the library for review.
 

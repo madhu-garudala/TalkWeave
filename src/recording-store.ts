@@ -1,4 +1,8 @@
+// A recording in progress lives in IndexedDB, one chunk a second, so that a
+// closed tab, a crash or a restarted server never costs more than a moment
+// of audio. Drafts are per browser and per address (localhost vs 127.0.0.1).
 import type { CaptureMetadata } from "../shared/types";
+
 export type RecordingDraft = CaptureMetadata & {
   sessionId: string;
   mimeType: string;
@@ -7,6 +11,7 @@ export type RecordingDraft = CaptureMetadata & {
   chunkCount: number;
   elapsed: number;
 };
+
 function open(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open("talkweave-recordings", 1);
@@ -26,6 +31,7 @@ function open(): Promise<IDBDatabase> {
       );
   });
 }
+
 async function transaction(
   stores: string[],
   mode: IDBTransactionMode,
@@ -44,6 +50,7 @@ async function transaction(
     db.close();
   }
 }
+
 export async function readRecording(
   sessionId: string,
 ): Promise<{ draft?: RecordingDraft; chunks: Blob[] }> {
@@ -55,7 +62,12 @@ export async function readRecording(
       const parts = tx.objectStore("chunks").index("session").getAll(sessionId);
       tx.oncomplete = () =>
         resolve({
-          draft: meta.result,
+          draft: meta.result && {
+            marks: [],
+            typed: [],
+            asks: [],
+            ...meta.result,
+          },
           chunks: parts.result
             .sort(
               (a: { index: number }, b: { index: number }) => a.index - b.index,
@@ -68,10 +80,29 @@ export async function readRecording(
     db.close();
   }
 }
+
+/** Which notebooks have audio in this browser that the app has not saved yet. */
+export async function draftSessionIds(): Promise<string[]> {
+  const db = await open();
+  try {
+    return await new Promise((resolve, reject) => {
+      const request = db
+        .transaction(["drafts"], "readonly")
+        .objectStore("drafts")
+        .getAllKeys();
+      request.onsuccess = () => resolve(request.result.map(String));
+      request.onerror = () => reject(request.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
 export const createRecording = (draft: RecordingDraft) =>
   transaction(["drafts"], "readwrite", (tx) => {
-    tx.objectStore("drafts").add(draft);
+    tx.objectStore("drafts").put(draft);
   });
+
 export const saveRecording = (
   draft: RecordingDraft,
   chunk?: { index: number; blob: Blob },
@@ -81,6 +112,7 @@ export const saveRecording = (
     if (chunk)
       tx.objectStore("chunks").put({ sessionId: draft.sessionId, ...chunk });
   });
+
 export const deleteRecording = (sessionId: string) =>
   transaction(["drafts", "chunks"], "readwrite", (tx) => {
     tx.objectStore("drafts").delete(sessionId);

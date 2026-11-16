@@ -1,17 +1,26 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
-  Check,
   Download,
+  Flag,
+  LoaderCircle,
   Mic,
+  Moon,
   Pause,
   Play,
   Square,
   Trash2,
-  Upload,
 } from "lucide-react";
-import type { CaptureMetadata, RecordingSegment } from "../shared/types";
-import { secondsLabel } from "../shared/types";
+import type {
+  AskNote,
+  AskReply,
+  CaptureMetadata,
+  RecordingSegment,
+} from "../shared/types";
+import { ASK_LIMITS, LIMITS, clock } from "../shared/types";
+import { api } from "./api";
+import { MicOption, micProcessing } from "./ui";
+import { stampLines, typedNotes } from "../shared/notepad";
 import {
   createRecording,
   deleteRecording,
@@ -28,35 +37,87 @@ type State =
   | "recording"
   | "paused"
   | "stopping"
-  | "ready";
+  | "saving"
+  | "failed";
+const BUSY: State[] = [
+  "requesting",
+  "starting",
+  "recording",
+  "paused",
+  "stopping",
+  "saving",
+];
 const formats = [
   "audio/webm;codecs=opus",
   "audio/mp4",
   "audio/ogg;codecs=opus",
   "audio/webm",
 ];
+const MAX_BYTES = 380 * 1024 * 1024;
+/** How far back an Ask reads: seconds, or null for everything so far. */
+const SPANS: [number | null, string][] = [
+  [180, "the last 3 minutes"],
+  [300, "the last 5 minutes"],
+  [null, "everything so far"],
+];
+const ASK_TOLD = "talkweave-ask-told";
+const told = () => {
+  try {
+    return localStorage.getItem(ASK_TOLD) === "1";
+  } catch {
+    return false;
+  }
+};
+
 export function Recorder({
   sessionId,
-  sessionTitle,
-  serverReady,
+  title,
+  autoStart,
+  append,
   disabled,
+  canAsk,
   onActive,
   onSave,
+  onDone,
+  onCancel,
 }: {
   sessionId: string;
-  sessionTitle: string;
-  serverReady: boolean;
+  /** The notebook's name, shown at the top of the notepad. */
+  title: string;
+  /** Begin listening as soon as the panel opens (the user already asked to). */
+  autoStart: boolean;
+  /** This recording continues an earlier one in the same notebook. */
+  append: boolean;
   disabled: boolean;
+  /** A key is set, so a question can be asked while listening. */
+  canAsk: boolean;
   onActive: (active: boolean) => void;
   onSave: (file: File, capture: CaptureMetadata) => Promise<void>;
+  onDone: () => void;
+  onCancel?: () => void;
 }) {
   const [state, setState] = useState<State>("loading");
   const [elapsed, setElapsed] = useState(0);
   const [level, setLevel] = useState(0);
   const [message, setMessage] = useState("");
-  const [saved, setSaved] = useState(0);
+  const [dim, setDim] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const [text, setText] = useState("");
+  const [flagged, setFlagged] = useState(0);
+  const [recovered, setRecovered] = useState(false);
   const [url, setUrl] = useState("");
-  const [saving, setSaving] = useState(false);
+  // Ask: closed and silent until the person opens it and presses something.
+  const [askOpen, setAskOpen] = useState(false);
+  const [question, setQuestion] = useState("");
+  const [span, setSpan] = useState(0);
+  const [asking, setAsking] = useState("");
+  const [reply, setReply] = useState<(AskReply & { question: string }) | null>(
+    null,
+  );
+  const [askError, setAskError] = useState("");
+  const [askTold, setAskTold] = useState(told);
+  const [kept, setKept] = useState(false);
+  const askAbort = useRef<AbortController | null>(null);
   const stateRef = useRef<State>("loading");
   const recorder = useRef<MediaRecorder | null>(null);
   const stream = useRef<MediaStream | null>(null);
@@ -64,42 +125,48 @@ export function Recorder({
   const chunks = useRef<Blob[]>([]);
   const pending = useRef<Promise<void>>(Promise.resolve());
   const mounted = useRef(true);
-  const cancelledRequest = useRef(false);
   const requestVersion = useRef(0);
-  const storageFailed = useRef(false);
   const context = useRef<AudioContext | null>(null);
   const analyser = useRef<AnalyserNode | null>(null);
+  const source = useRef<MediaStreamAudioSourceNode | null>(null);
+  // The open stretch of capture: where it began on the wall clock, on the
+  // monotonic clock, and in the audio.
   const interval = useRef<{ wall: number; mono: number; media: number } | null>(
     null,
   );
+  const beat = useRef<{ wall: number; mono: number } | null>(null);
   const duration = useRef(0);
-  const blobUrl = useRef("");
+  const wakeLock = useRef<WakeLockSentinel | null>(null);
+  const retry = useRef(0);
+  // The notepad: its lines, and the moment each was begun.
+  const pad = useRef<HTMLTextAreaElement>(null);
+  const written = useRef<{ lines: string[]; stamps: (number | null)[] }>({
+    lines: [""],
+    stamps: [null],
+  });
+  const typing = useRef(0);
+  const menuOpen = useRef(false);
+  menuOpen.current = menu;
+  const callbacks = useRef({ onActive, onSave, onDone });
+  callbacks.current = { onActive, onSave, onDone };
   const supported =
     typeof MediaRecorder !== "undefined" &&
     !!navigator.mediaDevices?.getUserMedia &&
     window.isSecureContext;
+
   function transition(value: State) {
     stateRef.current = value;
     if (mounted.current) setState(value);
-    onActive(
-      ["requesting", "starting", "recording", "paused", "stopping"].includes(
-        value,
-      ),
-    );
+    callbacks.current.onActive(BUSY.includes(value));
   }
   function warn(text: string) {
     if (mounted.current) setMessage(text);
     if (draft.current && !draft.current.warnings.includes(text))
       draft.current.warnings.push(text);
   }
-  function currentSeconds() {
-    return (
-      duration.current +
-      (interval.current
-        ? (performance.now() - interval.current.mono) / 1000
-        : 0)
-    );
-  }
+  const currentSeconds = () =>
+    duration.current +
+    (interval.current ? (performance.now() - interval.current.mono) / 1000 : 0);
   function intervalsSnapshot(): RecordingSegment[] {
     const values = draft.current?.intervals || [];
     const active = interval.current;
@@ -115,13 +182,11 @@ export function Recorder({
       },
     ];
   }
-  function snapshot(): RecordingDraft {
-    return {
-      ...draft.current!,
-      intervals: intervalsSnapshot(),
-      elapsed: currentSeconds(),
-    };
-  }
+  const snapshot = (): RecordingDraft => ({
+    ...draft.current!,
+    intervals: intervalsSnapshot(),
+    elapsed: currentSeconds(),
+  });
   function closeInterval() {
     if (!interval.current || !draft.current) return;
     draft.current.intervals = intervalsSnapshot();
@@ -129,20 +194,39 @@ export function Recorder({
     interval.current = null;
     draft.current.elapsed = duration.current;
   }
+  function openInterval() {
+    interval.current = {
+      wall: Date.now(),
+      mono: performance.now(),
+      media: duration.current,
+    };
+    beat.current = { wall: Date.now(), mono: performance.now() };
+  }
   function queueSave(chunk?: { index: number; blob: Blob }) {
     const value = snapshot();
     pending.current = pending.current
       .then(() => saveRecording(value, chunk))
-      .then(() => {
-        if (mounted.current) setSaved(value.bytes);
-      })
       .catch(() => {
-        storageFailed.current = true;
+        // Keep listening: the audio is still in memory and will be saved to
+        // the notebook at the end. Only the crash safety net is gone.
         warn(
-          "Browser storage could not save this recording. Recording has stopped. Download the available audio now; unsaved chunks remain only in this tab.",
+          "This browser's storage is full, so the recording is only held in this tab until you finish. Don't close or reload it.",
         );
-        stop(true);
       });
+  }
+  async function keepAwake() {
+    try {
+      if (document.visibilityState !== "visible" || wakeLock.current) return;
+      const lock = await navigator.wakeLock.request("screen");
+      wakeLock.current = lock;
+      // The browser drops the lock whenever the tab is hidden; it is taken
+      // again when the tab comes back.
+      lock.addEventListener("release", () => {
+        if (wakeLock.current === lock) wakeLock.current = null;
+      });
+    } catch {
+      /* Optional: not every browser can hold the screen awake. */
+    }
   }
   function release() {
     stream.current?.getTracks().forEach((t) => t.stop());
@@ -150,15 +234,10 @@ export function Recorder({
     void context.current?.close().catch(() => {});
     context.current = null;
     analyser.current = null;
+    source.current = null;
+    void wakeLock.current?.release().catch(() => {});
+    wakeLock.current = null;
     if (mounted.current) setLevel(0);
-  }
-  function preview() {
-    if (blobUrl.current) URL.revokeObjectURL(blobUrl.current);
-    const blob = new Blob(chunks.current, {
-      type: draft.current?.mimeType || "audio/webm",
-    });
-    blobUrl.current = URL.createObjectURL(blob);
-    if (mounted.current) setUrl(blobUrl.current);
   }
   function stop(interrupted = false) {
     const r = recorder.current;
@@ -170,125 +249,242 @@ export function Recorder({
       r.stop();
     } catch {
       release();
-      transition("ready");
-      preview();
+      void upload();
     }
   }
+  function recordingFile() {
+    const mime = draft.current?.mimeType || "audio/webm";
+    const extension = mime.includes("mp4")
+      ? "m4a"
+      : mime.includes("ogg")
+        ? "ogg"
+        : "webm";
+    return new File(
+      chunks.current,
+      `talkweave-${draft.current!.id}.${extension}`,
+      { type: mime },
+    );
+  }
+  /** Hand the finished recording to the notebook. Retries until it lands. */
+  async function upload() {
+    if (!draft.current || !chunks.current.length) {
+      await deleteRecording(sessionId).catch(() => {});
+      transition("idle");
+      return;
+    }
+    transition("saving");
+    window.clearTimeout(retry.current);
+    try {
+      await pending.current;
+      const {
+        id,
+        startedAt,
+        intervals,
+        interrupted,
+        warnings,
+        marks,
+        typed,
+        asks,
+        processing,
+      } = draft.current;
+      await callbacks.current.onSave(recordingFile(), {
+        id,
+        startedAt,
+        intervals,
+        interrupted,
+        warnings,
+        marks,
+        typed,
+        asks,
+        processing,
+      });
+      await deleteRecording(sessionId).catch(() => {});
+      if (!mounted.current) return;
+      transition("idle");
+      callbacks.current.onDone();
+    } catch (error) {
+      if (!mounted.current) return;
+      setMessage(
+        (error instanceof Error
+          ? error.message
+          : "Couldn't save the recording.") +
+          " Your audio is safe in this browser and will be saved as soon as the app responds.",
+      );
+      setUrl((old) => {
+        if (old) URL.revokeObjectURL(old);
+        return URL.createObjectURL(recordingFile());
+      });
+      transition("failed");
+      retry.current = window.setTimeout(() => {
+        if (mounted.current && stateRef.current === "failed") void upload();
+      }, 5000);
+    }
+  }
+
   useEffect(() => {
     mounted.current = true;
+    // React runs effects twice in development; only the surviving run may
+    // touch the microphone.
+    let current = true;
     void readRecording(sessionId)
       .then((result) => {
-        if (!mounted.current) return;
-        if (result.draft) {
+        if (!current) return;
+        if (result.draft && result.chunks.length) {
+          // Audio from a tab that closed, crashed or reloaded mid-recording.
           draft.current = result.draft;
           chunks.current = result.chunks;
           duration.current = result.draft.elapsed;
           setElapsed(result.draft.elapsed);
-          setSaved(result.draft.bytes);
           if (result.draft.status !== "ready") {
             draft.current.interrupted = true;
             draft.current.status = "interrupted";
-            warn(
-              "Recovered saved chunks after an interruption. The last unsaved audio may be missing. Preview or download before saving; timing will need review.",
-            );
+            setRecovered(true);
           }
-          preview();
-          transition("ready");
-        } else transition("idle");
+          void upload();
+        } else {
+          transition("idle");
+          if (autoStart) void start();
+        }
       })
       .catch(() => {
-        if (mounted.current) {
-          warn(
-            "Browser recording storage is unavailable. Allow site storage or use another browser to record safely.",
-          );
-          transition("idle");
-        }
+        if (!current) return;
+        transition("idle");
+        if (autoStart) void start();
       });
     const unload = (e: BeforeUnloadEvent) => {
-      if (
-        ["recording", "paused", "requesting", "starting", "stopping"].includes(
-          stateRef.current,
-        )
-      ) {
+      if (BUSY.includes(stateRef.current)) {
         e.preventDefault();
         e.returnValue = "";
       }
     };
-    const hidden = () => {
-      if (document.hidden && recorder.current?.state === "recording") {
-        warn(
-          "Recording paused because the tab was hidden. Return to this tab and resume. Screen-lock and background recording are not supported yet.",
-        );
-        recorder.current.pause();
-      }
+    const visible = () => {
+      if (stateRef.current === "recording") void keepAwake();
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setDim(false);
+      setMenu(false);
+      pad.current?.focus();
+    };
+    const outside = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement | null)?.closest?.(".rec")) setMenu(false);
     };
     window.addEventListener("beforeunload", unload);
-    document.addEventListener("visibilitychange", hidden);
+    document.addEventListener("visibilitychange", visible);
+    document.addEventListener("pointerdown", outside);
+    window.addEventListener("keydown", key);
     return () => {
+      current = false;
       mounted.current = false;
-      cancelledRequest.current = true;
+      requestVersion.current++;
+      window.clearTimeout(retry.current);
+      window.clearTimeout(typing.current);
       window.removeEventListener("beforeunload", unload);
-      document.removeEventListener("visibilitychange", hidden);
-      if (recorder.current?.state !== "inactive") stop(true);
+      document.removeEventListener("visibilitychange", visible);
+      document.removeEventListener("pointerdown", outside);
+      window.removeEventListener("keydown", key);
+      askAbort.current?.abort();
+      if (recorder.current && recorder.current.state !== "inactive") stop(true);
       release();
-      if (blobUrl.current) URL.revokeObjectURL(blobUrl.current);
+      callbacks.current.onActive(false);
     };
+    // The recorder belongs to one notebook for its whole life.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
   useEffect(() => {
     if (state !== "recording" && state !== "paused") return;
     const timer = window.setInterval(() => {
-      setElapsed(currentSeconds());
-      if (stateRef.current === "recording" && analyser.current) {
+      const now = { wall: Date.now(), mono: performance.now() };
+      // If the wall clock jumped ahead of the stopwatch, the computer slept:
+      // nothing was recorded in between, so start a new stretch of capture.
+      if (
+        stateRef.current === "recording" &&
+        beat.current &&
+        interval.current
+      ) {
+        const gap =
+          now.wall - beat.current.wall - (now.mono - beat.current.mono);
+        if (gap > 3000) {
+          closeInterval();
+          openInterval();
+          warn(
+            `This computer went to sleep for about ${Math.max(1, Math.round(gap / 60000))} min. Nothing was recorded during that time.`,
+          );
+          queueSave();
+        }
+      }
+      beat.current = now;
+      const seconds = currentSeconds();
+      // Whole seconds, so the notepad is not redrawn ten times a second.
+      setElapsed(Math.floor(seconds));
+      // The level only shows in the controls, so only measure it for them.
+      if (
+        stateRef.current === "recording" &&
+        analyser.current &&
+        menuOpen.current &&
+        !document.hidden
+      ) {
         const values = new Uint8Array(analyser.current.fftSize);
         analyser.current.getByteTimeDomainData(values);
         const rms = Math.sqrt(
           values.reduce((n, v) => n + ((v - 128) / 128) ** 2, 0) /
             values.length,
         );
-        setLevel(Math.min(1, rms * 6));
+        // Rise at once, fall gently, so speech reads as movement, not flicker.
+        setLevel((previous) => Math.max(Math.min(1, rms * 7), previous * 0.75));
       } else setLevel(0);
-      if (currentSeconds() >= 7199) {
+      if (seconds >= LIMITS.audioSeconds - 1) {
         warn(
-          "The two-hour recording limit was reached. Save this recording and start a new session.",
+          "That's the longest a single notebook can hold, so listening stopped.",
         );
         stop();
       }
     }, 100);
     return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
+
   async function start() {
-    if (!supported) return;
+    if (!supported || BUSY.includes(stateRef.current)) return;
     setMessage("");
-    cancelledRequest.current = false;
+    setRecovered(false);
     transition("requesting");
     const version = ++requestVersion.current;
-    let createdDraft = false;
+    const stale = () => !mounted.current || version !== requestVersion.current;
     try {
+      // A talk is far from the microphone. Voice-call processing treats
+      // distant speech as noise and may thin it out, so it is off unless
+      // the person turned it on to compare the two in a real room.
+      const processing = micProcessing();
       const media = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true },
+        audio: {
+          echoCancellation: processing,
+          noiseSuppression: processing,
+          autoGainControl: true,
+        },
         video: false,
       });
-      if (
-        cancelledRequest.current ||
-        !mounted.current ||
-        version !== requestVersion.current
-      ) {
-        media.getTracks().forEach((t) => t.stop());
-        return;
-      }
+      if (stale()) return media.getTracks().forEach((t) => t.stop());
       transition("starting");
       stream.current = media;
-      storageFailed.current = false;
       const mimeType = formats.find((t) => MediaRecorder.isTypeSupported(t));
       const r = new MediaRecorder(media, {
         ...(mimeType ? { mimeType } : {}),
-        audioBitsPerSecond: 128000,
+        audioBitsPerSecond: 64000,
       });
       recorder.current = r;
       chunks.current = [];
       duration.current = 0;
       setElapsed(0);
-      setSaved(0);
+      setFlagged(0);
+      setText("");
+      setMenu(false);
+      setAskOpen(false);
+      setReply(null);
+      setAskError("");
+      setQuestion("");
+      written.current = { lines: [""], stamps: [null] };
       draft.current = {
         id: crypto.randomUUID(),
         sessionId,
@@ -296,51 +492,47 @@ export function Recorder({
         intervals: [],
         interrupted: false,
         warnings: [],
+        marks: [],
+        typed: [],
+        asks: [],
+        processing,
         mimeType: r.mimeType || mimeType || "audio/webm",
         status: "recording",
         bytes: 0,
         chunkCount: 0,
         elapsed: 0,
       };
-      await createRecording(draft.current);
-      createdDraft = true;
-      if (
-        cancelledRequest.current ||
-        !mounted.current ||
-        version !== requestVersion.current
-      ) {
-        release();
-        await deleteRecording(sessionId);
-        return;
+      await deleteRecording(sessionId).catch(() => {});
+      await createRecording(draft.current).catch(() =>
+        warn(
+          "This browser won't store the recording as it goes, so it is only held in this tab until you finish. Don't close or reload it.",
+        ),
+      );
+      if (stale()) {
+        media.getTracks().forEach((t) => t.stop());
+        return void deleteRecording(sessionId).catch(() => {});
       }
       try {
         const ctx = new AudioContext();
         context.current = ctx;
-        const source = ctx.createMediaStreamSource(media);
         const a = ctx.createAnalyser();
-        a.fftSize = 256;
-        source.connect(a);
+        // About 85 ms of sound per reading: nearly everything since the last one.
+        a.fftSize = 4096;
+        source.current = ctx.createMediaStreamSource(media);
+        source.current.connect(a);
         analyser.current = a;
         await ctx.resume();
       } catch {
-        warn(
-          "Audio is recording, but the input-level meter is unavailable in this browser.",
-        );
-      }
-      if (
-        cancelledRequest.current ||
-        !mounted.current ||
-        version !== requestVersion.current
-      ) {
-        media.getTracks().forEach((t) => t.stop());
-        if (createdDraft) await deleteRecording(sessionId);
-        return;
+        /* The level meter is a nicety; recording works without it. */
       }
       r.onstart = () => {
-        const wall = Date.now();
-        draft.current!.startedAt = new Date(wall).toISOString();
-        interval.current = { wall, mono: performance.now(), media: 0 };
+        duration.current = 0;
+        openInterval();
+        draft.current!.startedAt = new Date(
+          interval.current!.wall,
+        ).toISOString();
         transition("recording");
+        void keepAwake();
         queueSave();
       };
       r.onpause = () => {
@@ -350,11 +542,7 @@ export function Recorder({
         queueSave();
       };
       r.onresume = () => {
-        interval.current = {
-          wall: Date.now(),
-          mono: performance.now(),
-          media: duration.current,
-        };
+        openInterval();
         draft.current!.status = "recording";
         transition("recording");
         queueSave();
@@ -366,24 +554,22 @@ export function Recorder({
         draft.current.bytes += e.data.size;
         draft.current.chunkCount = chunks.current.length;
         queueSave({ index, blob: e.data });
-        if (draft.current.bytes > 240 * 1024 * 1024) {
-          warn(
-            "The recording size limit was reached. Save this recording before continuing in a new session.",
-          );
+        if (draft.current.bytes > MAX_BYTES) {
+          warn("This recording reached its size limit, so listening stopped.");
           stop();
         }
       };
       r.onerror = () => {
         warn(
-          "The microphone recorder reported an error. Recording stopped; preview the audio that was saved.",
+          "The recorder hit an error and stopped. Everything up to that point is kept.",
         );
         stop(true);
       };
-      r.onstop = async () => {
+      r.onstop = () => {
         if (stateRef.current !== "stopping") {
           draft.current!.interrupted = true;
           warn(
-            "Recording ended unexpectedly. Preview the recovered audio before saving; timing will need review.",
+            "Listening ended unexpectedly. Everything up to that point is kept.",
           );
         }
         closeInterval();
@@ -392,235 +578,339 @@ export function Recorder({
           ? "interrupted"
           : "ready";
         queueSave();
-        await pending.current;
         if (mounted.current) {
           setElapsed(duration.current);
-          transition("ready");
-          preview();
+          void upload();
         }
       };
       for (const track of media.getAudioTracks()) {
         track.onended = () => {
           if (r.state !== "inactive") {
             warn(
-              "The microphone disconnected. Recording stopped; reconnect it before starting another recording.",
+              "The microphone was disconnected, so listening stopped. Everything up to that point is kept.",
             );
             stop(true);
           }
         };
+        // A system-level mute is usually brief (another app, a device
+        // switch). Say so, but keep going: stopping would lose the talk.
         track.onmute = () => {
-          if (r.state === "recording") {
+          if (r.state === "recording")
             warn(
-              "The microphone became unavailable. Recording stopped instead of silently capturing a gap.",
+              "The microphone is muted by the system, so silence is being recorded. Check your input device.",
             );
-            stop(true);
-          }
         };
+        track.onunmute = () => mounted.current && setMessage("");
       }
       r.start(1000);
     } catch (error) {
       if (version !== requestVersion.current) return;
       release();
-      if (createdDraft && !chunks.current.length)
-        await deleteRecording(sessionId).catch(() => {});
       recorder.current = null;
+      await deleteRecording(sessionId).catch(() => {});
+      draft.current = null;
       transition("idle");
       const name = error instanceof DOMException ? error.name : "";
-      warn(
+      setMessage(
         name === "NotAllowedError"
-          ? "Microphone access was denied. Allow the microphone in your browser’s site settings, then try again."
+          ? "The browser blocked the microphone. Allow it for this page (the icon in the address bar), then start again."
           : name === "NotFoundError"
-            ? "No microphone was found. Connect an input device, then try again."
+            ? "No microphone was found. Plug one in or check your sound settings, then start again."
             : name === "NotReadableError"
-              ? "The microphone is busy or unavailable. Close other recording apps and try again."
-              : "Could not start recording. Check microphone permissions and available browser storage, then try again.",
+              ? "Another app is holding the microphone. Close it, then start again."
+              : "Listening couldn't start. Check the microphone permission for this page and try again.",
       );
     }
   }
-  function file() {
-    const mime = draft.current?.mimeType || "audio/webm";
-    const extension = mime.includes("mp4")
-      ? "m4a"
-      : mime.includes("ogg")
-        ? "ogg"
-        : "webm";
-    return new File(
-      chunks.current,
-      `talkweave-recording-${draft.current!.id}.${extension}`,
-      { type: mime },
+  function flag() {
+    if (stateRef.current !== "recording" || !draft.current) return;
+    const at = currentSeconds();
+    // Ignore a double tap.
+    if (at - (draft.current.marks.at(-1) ?? -10) < 2) return;
+    draft.current.marks.push(at);
+    setFlagged(draft.current.marks.length);
+    queueSave();
+  }
+  /** Each line of the notepad is kept with the moment it was begun. */
+  function write(value: string) {
+    setText(value);
+    if (!draft.current) return;
+    const lines = value.split("\n");
+    const stamps = stampLines(
+      written.current.lines,
+      written.current.stamps,
+      lines,
+      currentSeconds(),
     );
+    written.current = { lines, stamps };
+    draft.current.typed = typedNotes(lines, stamps);
+    // Kept in the browser as you go, like the audio, a moment after you pause.
+    window.clearTimeout(typing.current);
+    typing.current = window.setTimeout(() => {
+      if (draft.current && BUSY.includes(stateRef.current)) queueSave();
+    }, 700);
   }
-  async function save() {
-    if (!draft.current || !chunks.current.length) return;
-    setSaving(true);
-    try {
-      await pending.current;
-      const { id, startedAt, intervals, interrupted, warnings } = draft.current;
-      await onSave(file(), { id, startedAt, intervals, interrupted, warnings });
-      await deleteRecording(sessionId);
-    } catch (error) {
-      warn(
-        error instanceof Error
-          ? error.message
-          : "Could not save to the session. Your local recording is retained; reconnect and retry.",
+  /**
+   * Ask about the talk so far. This is the one moment before Weave at which
+   * anything leaves the computer, and only because the person pressed it.
+   */
+  async function ask(kind: AskNote["kind"]) {
+    const text = question.trim();
+    if (asking || !draft.current || (kind === "ask" && !text)) return;
+    const [seconds, label] = SPANS[span];
+    const at = currentSeconds();
+    setAskError("");
+    setReply(null);
+    setKept(false);
+    if (at < 10)
+      return setAskError(
+        "There isn't enough of the talk yet. Try in a moment.",
       );
-    } finally {
-      if (mounted.current) setSaving(false);
+    setAsking(`Sending ${label}…`);
+    try {
+      localStorage.setItem(ASK_TOLD, "1");
+    } catch {
+      /* Then it is simply said again next time. */
     }
+    const controller = new AbortController();
+    askAbort.current = controller;
+    try {
+      // Ask the recorder for what it is holding, so the last second is in.
+      if (recorder.current && recorder.current.state !== "inactive") {
+        recorder.current.requestData();
+        await new Promise((done) => window.setTimeout(done, 300));
+      }
+      const form = new FormData();
+      form.append(
+        "meta",
+        JSON.stringify({
+          captureId: draft.current.id,
+          elapsed: currentSeconds(),
+          window: seconds,
+          kind,
+          question: kind === "ask" ? text : "",
+          marks: draft.current.marks,
+          typed: draft.current.typed,
+        }),
+      );
+      form.append("audio", recordingFile());
+      const answer = await api<AskReply>(
+        `/sessions/${sessionId}/ask`,
+        "POST",
+        form,
+        true,
+        controller.signal,
+      );
+      if (!mounted.current || controller.signal.aborted || !draft.current)
+        return;
+      setReply({ ...answer, question: kind === "ask" ? text : "" });
+      setAskTold(true);
+      if (kind === "ask") setQuestion("");
+      // Kept with the recording, so it shows up later under this talk.
+      if (draft.current.asks!.length < ASK_LIMITS.turns) {
+        draft.current.asks!.push({
+          at,
+          kind,
+          question: kind === "ask" ? text : "",
+          answer: answer.lines.join("\n").slice(0, ASK_LIMITS.answer),
+        });
+        queueSave();
+      }
+    } catch (error) {
+      if (mounted.current && !controller.signal.aborted)
+        setAskError(
+          error instanceof Error ? error.message : "No answer came back.",
+        );
+    } finally {
+      if (askAbort.current === controller) askAbort.current = null;
+      if (mounted.current) setAsking("");
+    }
+  }
+  /** Copy the reply into the notepad as lines of the person's own. */
+  function keep() {
+    if (!reply) return;
+    const lines =
+      reply.kind === "suggest"
+        ? reply.lines.map((line) => "? " + line)
+        : [`Q: ${reply.question}`, `A: ${reply.lines.join(" ")}`];
+    write(
+      (text && !text.endsWith("\n") ? text + "\n" : text) +
+        lines.join("\n") +
+        "\n",
+    );
+    setKept(true);
+  }
+  function closeAsk() {
+    askAbort.current?.abort();
+    setAskOpen(false);
+    setReply(null);
+    setAskError("");
+    pad.current?.focus();
+  }
+  function leaveDim() {
+    setDim(false);
+    pad.current?.focus();
   }
   async function discard() {
-    if (
-      !window.confirm(
-        "Delete this browser recording? Download a copy first if you want to keep it.",
-      )
-    )
+    if (!window.confirm("Throw this recording away? This can't be undone."))
       return;
-    try {
-      await deleteRecording(sessionId);
-      chunks.current = [];
-      draft.current = null;
-      duration.current = 0;
-      setElapsed(0);
-      setSaved(0);
-      setMessage("");
-      if (blobUrl.current) URL.revokeObjectURL(blobUrl.current);
-      setUrl("");
-      transition("idle");
-    } catch {
-      warn("Could not delete browser recording storage. Please retry.");
-    }
+    window.clearTimeout(retry.current);
+    await deleteRecording(sessionId).catch(() => {});
+    chunks.current = [];
+    draft.current = null;
+    setMessage("");
+    transition("idle");
   }
-  const active = state === "recording" || state === "paused";
+
+  const live = state === "recording";
+  const active = live || state === "paused";
+  const alert = message && (
+    <p className="notice warn" role="alert">
+      <AlertCircle size={17} />
+      <span>{message}</span>
+    </p>
+  );
   return (
-    <section
-      className={"recorder-panel recorder-" + state}
-      aria-label="Device recording"
-    >
-      <div className="recorder-heading">
-        <span className="recorder-icon">
-          <Mic size={23} />
-        </span>
-        <div>
-          <span className="eyebrow">CAPTURE IT HERE</span>
-          <h2>
-            {state === "ready"
-              ? "Your recording is ready."
-              : "Record from this device."}
-          </h2>
-        </div>
-        <span
-          className={
-            "recording-status " + (state === "recording" ? "is-live" : "")
-          }
-          role="status"
-        >
-          {state === "recording"
-            ? "Recording"
-            : state === "paused"
-              ? "Paused"
-              : state === "stopping"
-                ? "Saving local audio…"
-                : state === "requesting"
-                  ? "Waiting for microphone…"
-                  : state === "starting"
-                    ? "Starting microphone…"
-                    : state === "ready"
-                      ? storageFailed.current
-                        ? "Download to keep your audio"
-                        : "Saved in this browser"
-                      : "Microphone audio"}
-        </span>
-      </div>
-      {!serverReady && (
-        <div className="recorder-message" role="alert">
-          <AlertCircle size={17} />
-          <span>
-            The running server needs a restart to attach recordings. Stop it
-            with Ctrl+C and run npm run dev again. Existing browser recordings
-            are kept; retry Save to session after restarting.
-          </span>
-        </div>
-      )}
-      {state === "ready" && (
-        <p className="muted">
-          Your audio is saved in this browser. Choose{" "}
-          <strong>Save to session</strong> to attach it to “{sessionTitle}”,
-          then add photos and create your notebook.
-        </p>
-      )}
+    <section className={"recorder is-" + state} aria-label="Listening">
       {!supported ? (
-        <div className="recorder-message">
-          <AlertCircle size={17} />
-          <span>
-            Recording requires a supported browser on HTTPS or localhost. Open
-            this app directly on this device using a secure address, or import a
-            recording.
-          </span>
-        </div>
-      ) : state === "idle" || state === "loading" ? (
-        <div className="recorder-idle">
-          <p>
-            Use your microphone, then add slide photos and create your notebook.
-            Record only where permitted. Keep this tab visible; switching apps
-            or locking the screen can interrupt capture.
+        <div className="recorder-rest">
+          <p className="notice warn">
+            <AlertCircle size={17} />
+            This browser can't record here. Open TalkWeave in Chrome, Edge,
+            Safari or Firefox at its localhost address, or bring a recording you
+            made elsewhere.
           </p>
+        </div>
+      ) : state === "loading" ? (
+        <div className="recorder-rest" />
+      ) : state === "idle" ? (
+        <div className="recorder-rest">
           <button
-            className="primary"
-            disabled={disabled || !serverReady || state === "loading"}
+            className="listen-button"
+            disabled={disabled}
             onClick={() => void start()}
           >
-            <Mic size={17} />
-            Start recording
+            <span className="listen-orb">
+              <Mic size={30} />
+            </span>
+            {append ? "Listen some more" : "Start listening"}
           </button>
+          <p className="recorder-hint">
+            {append
+              ? "The new audio is added to the end of this recording."
+              : "Uses this computer's microphone. It keeps listening while you use other tabs and apps."}{" "}
+            Only record where you're allowed to.
+          </p>
+          <MicOption />
+          {onCancel && (
+            <button className="link" onClick={onCancel}>
+              Not now
+            </button>
+          )}
         </div>
       ) : state === "requesting" || state === "starting" ? (
-        <div className="recorder-idle">
-          <p>
+        <div className="recorder-rest">
+          <LoaderCircle className="spin" size={26} />
+          <p className="recorder-hint">
             {state === "requesting"
-              ? "Choose Allow in your browser’s microphone prompt."
-              : "Preparing local recording storage…"}
+              ? "Allow the microphone when your browser asks."
+              : "Starting…"}
           </p>
           {state === "requesting" && (
             <button
-              className="secondary"
+              className="link"
               onClick={() => {
-                cancelledRequest.current = true;
                 requestVersion.current++;
                 transition("idle");
               }}
             >
-              Cancel request
+              Cancel
             </button>
           )}
         </div>
-      ) : (
-        <>
-          <div className="recorder-console">
-            <div className="recording-clock">
-              {secondsLabel(elapsed)}
-              <span>
-                {state === "ready"
-                  ? "recorded audio"
-                  : "elapsed recording time"}
-              </span>
-            </div>
-            <div
-              className="input-meter"
-              aria-label="Microphone input level"
-              role="meter"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={Math.round(level * 100)}
+      ) : state === "saving" || state === "stopping" ? (
+        <div className="recorder-rest" role="status">
+          <LoaderCircle className="spin" size={26} />
+          <p className="recorder-clock small">{clock(elapsed)}</p>
+          <p className="recorder-hint">
+            {recovered
+              ? "Found audio from before this page closed. Saving it to your notebook…"
+              : "Saving your recording to this notebook…"}
+          </p>
+        </div>
+      ) : state === "failed" ? (
+        <div className="recorder-rest">
+          <p className="recorder-clock small">{clock(elapsed)}</p>
+          <div className="button-row">
+            <button className="primary" onClick={() => void upload()}>
+              Try again now
+            </button>
+            {url && (
+              <a className="button" href={url} download={recordingFile().name}>
+                <Download size={16} />
+                Download a copy
+              </a>
+            )}
+            <button
+              className="button danger-text"
+              onClick={() => void discard()}
             >
-              {Array.from({ length: 24 }, (_, i) => (
-                <i key={i} className={i / 24 < level ? "lit" : ""} />
-              ))}
-            </div>
-            <div className="recording-controls">
-              {active && (
-                <>
+              <Trash2 size={15} />
+              Discard
+            </button>
+          </div>
+        </div>
+      ) : (
+        // While it records, the page is a plain notepad. The only sign of the
+        // recording is one small button that opens the controls.
+        <div className="notepad">
+          <header className="notepad-bar">
+            <span className="notepad-name">TalkWeave</span>
+            <div className="rec">
+              <button
+                className="rec-button"
+                aria-haspopup="true"
+                aria-expanded={menu}
+                title="Recording controls"
+                onClick={() => setMenu((open) => !open)}
+              >
+                <span className={"rec-dot" + (live ? " on" : "")} />
+                {live ? "Recording" : "Paused"}
+              </button>
+              {menu && (
+                <div
+                  className="rec-menu"
+                  role="group"
+                  aria-label="Recording controls"
+                >
+                  <div className="rec-readout">
+                    <span className="rec-clock" aria-label="Time recorded">
+                      {clock(elapsed)}
+                    </span>
+                    <div
+                      className="meter"
+                      role="meter"
+                      aria-label="Microphone level"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(level * 100)}
+                    >
+                      {Array.from({ length: 14 }, (_, i) => {
+                        // Mirror outwards from the middle, like a quiet waveform.
+                        const distance = Math.abs(i - 6.5) / 7;
+                        return (
+                          <i
+                            key={i}
+                            style={{
+                              height: `${12 + Math.max(0, level * 1.25 - distance) * 88}%`,
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
                   <button
-                    className="secondary"
+                    className="button small"
                     onClick={() => {
                       if (recorder.current?.state === "recording")
                         recorder.current.pause();
@@ -628,66 +918,173 @@ export function Recorder({
                         recorder.current.resume();
                     }}
                   >
-                    {state === "paused" ? (
-                      <Play size={16} />
-                    ) : (
-                      <Pause size={16} />
-                    )}{" "}
-                    {state === "paused"
-                      ? "Resume recording"
-                      : "Pause recording"}
+                    {live ? <Pause size={14} /> : <Play size={14} />}
+                    {live ? "Pause" : "Resume"}
                   </button>
-                  <button className="record-stop" onClick={() => stop()}>
-                    <Square size={14} />
-                    Stop recording
+                  <button
+                    className="button small"
+                    disabled={!live}
+                    onClick={flag}
+                    title="Mark this moment as important without typing anything"
+                  >
+                    <Flag size={14} />
+                    Flag this moment
+                    {flagged > 0 && <span className="count">{flagged}</span>}
                   </button>
-                </>
-              )}
-              {state === "ready" && (
-                <button
-                  className="primary"
-                  disabled={saving || disabled || !chunks.current.length}
-                  onClick={() => void save()}
-                >
-                  <Upload size={16} />
-                  {saving ? "Saving to session…" : "Save to session"}
-                </button>
+                  <button
+                    className="button small"
+                    onClick={() => {
+                      setMenu(false);
+                      setDim(true);
+                    }}
+                  >
+                    <Moon size={14} />
+                    Dim the screen
+                  </button>
+                  <button className="primary small" onClick={() => stop()}>
+                    <Square size={12} />
+                    Finish
+                  </button>
+                  <p className="rec-hint">
+                    Saved on this computer as it goes. Other tabs and apps are
+                    fine; keep this window open and the laptop awake.
+                  </p>
+                </div>
               )}
             </div>
+          </header>
+          {alert}
+          <div className="notepad-page">
+            <h1>{title}</h1>
+            <textarea
+              ref={pad}
+              autoFocus
+              aria-label="Your notes"
+              placeholder="Jot things down as you go. Each line remembers when you wrote it."
+              spellCheck
+              value={text}
+              onChange={(e) => write(e.target.value)}
+            />
+            {canAsk && (
+              // Easy to miss on purpose. Nothing is sent until a button
+              // inside the opened strip is pressed.
+              <div className="ask">
+                {!askOpen ? (
+                  <button className="ask-open" onClick={() => setAskOpen(true)}>
+                    Ask a question
+                  </button>
+                ) : (
+                  <div className="ask-strip" role="group" aria-label="Ask">
+                    {!askTold && (
+                      <p className="ask-note">
+                        Asking sends the recent part of this recording to OpenAI
+                        to be transcribed, now rather than when you weave.
+                        Nothing is sent until you press a button here. Typing is
+                        picked up by the microphone, so keep it short.
+                      </p>
+                    )}
+                    <form
+                      className="ask-row"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void ask("ask");
+                      }}
+                    >
+                      <input
+                        autoFocus
+                        aria-label="Your question about the talk"
+                        placeholder="What did they mean by…"
+                        maxLength={ASK_LIMITS.question}
+                        value={question}
+                        disabled={!!asking}
+                        onChange={(e) => setQuestion(e.target.value)}
+                      />
+                      <button
+                        className="button small"
+                        disabled={!!asking || !question.trim()}
+                      >
+                        Ask
+                      </button>
+                    </form>
+                    <div className="ask-tools">
+                      <button
+                        className="link"
+                        disabled={!!asking}
+                        onClick={() => void ask("suggest")}
+                      >
+                        Suggest questions for the speaker
+                      </button>
+                      <label>
+                        from{" "}
+                        <select
+                          aria-label="How much of the talk to send"
+                          value={span}
+                          disabled={!!asking}
+                          onChange={(e) => setSpan(Number(e.target.value))}
+                        >
+                          {SPANS.map(([, label], i) => (
+                            <option key={label} value={i}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button className="link" onClick={closeAsk}>
+                        Close
+                      </button>
+                    </div>
+                    {asking && (
+                      <p className="ask-note" role="status">
+                        <LoaderCircle className="spin" size={13} /> {asking}
+                      </p>
+                    )}
+                    {askError && (
+                      <p className="ask-note" role="alert">
+                        {askError}
+                      </p>
+                    )}
+                    {reply && (
+                      <div className="ask-reply" aria-live="polite">
+                        {reply.kind === "suggest" ? (
+                          <ul>
+                            {reply.lines.map((line, i) => (
+                              <li key={i}>{line}</li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p>{reply.lines.join(" ")}</p>
+                        )}
+                        <p className="ask-note">
+                          From a rough machine transcript of {clock(reply.from)}
+                          –{clock(reply.to)}. Names and numbers may be misheard;
+                          the recording is what counts.{" "}
+                          <button
+                            className="link"
+                            disabled={kept}
+                            onClick={keep}
+                          >
+                            {kept ? "Added to your notes" : "Add to my notes"}
+                          </button>
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
-          <div className="recording-storage">
-            <Check size={13} />
-            {(saved / 1024 / 1024).toFixed(2)} MB saved locally ·{" "}
-            {draft.current?.chunkCount || 0} chunks · no cloud processing yet
-          </div>
-          {state === "ready" && url && (
-            <div className="recording-preview">
-              <audio controls src={url} preload="metadata" />
-              <a
-                className="text-button"
-                href={url}
-                download={`talkweave-recording.${draft.current?.mimeType.includes("mp4") ? "m4a" : draft.current?.mimeType.includes("ogg") ? "ogg" : "webm"}`}
-              >
-                <Download size={15} />
-                Download audio
-              </a>
-              <button
-                className="text-button"
-                disabled={saving}
-                onClick={() => void discard()}
-              >
-                <Trash2 size={14} />
-                Discard
-              </button>
-            </div>
-          )}
-        </>
-      )}
-      {message && (
-        <div className="recorder-message" role="alert">
-          <AlertCircle size={17} />
-          <span>{message}</span>
         </div>
+      )}
+      {!active && alert}
+      {dim && active && (
+        <button
+          className="dim-screen"
+          onClick={leaveDim}
+          aria-label="Leave dimmed screen"
+        >
+          <span className={"rec-dot" + (live ? " on" : "")} />
+          <span className="dim-hint">Click anywhere to come back</span>
+        </button>
       )}
     </section>
   );
